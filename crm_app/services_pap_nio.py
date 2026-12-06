@@ -1335,16 +1335,74 @@ class PAPNioAutomation:
     def _numero_mfa_visivel(self) -> str:
         if not self.page:
             return ""
-        for seletor in ("#idRichContext_DisplaySign", "#idRemoteNGC_DisplaySign"):
+        for seletor in (
+            "#idRichContext_DisplaySign",
+            "#idRemoteNGC_DisplaySign",
+            "[id*='DisplaySign']",
+            "[class*='DisplaySign']",
+        ):
             try:
                 campo = self.page.query_selector(seletor)
                 if campo and campo.is_visible():
                     texto = (campo.inner_text() or "").strip()
-                    if texto.isdigit() and len(texto) <= 3:
+                    if texto.isdigit() and 2 <= len(texto) <= 3:
                         return texto
             except Exception:
                 continue
+        try:
+            via_dom = self.page.evaluate(
+                """() => {
+                    const sels = [
+                        '#idRichContext_DisplaySign',
+                        '#idRemoteNGC_DisplaySign',
+                        '[id*="DisplaySign"]',
+                        '[class*="DisplaySign"]',
+                        '[aria-label*="number"]',
+                        '[aria-label*="número"]',
+                        '[aria-label*="numero"]',
+                    ];
+                    for (const sel of sels) {
+                        const el = document.querySelector(sel);
+                        if (!el) continue;
+                        const t = (el.innerText || el.textContent || '').trim();
+                        if (/^\\d{2,3}$/.test(t)) return t;
+                    }
+                    const nos = Array.from(document.querySelectorAll('div, span, p, strong, h1, h2'));
+                    for (const no of nos) {
+                        const t = (no.innerText || no.textContent || '').trim();
+                        if (!/^\\d{2,3}$/.test(t)) continue;
+                        const estilo = window.getComputedStyle(no);
+                        const tamanho = parseFloat(estilo.fontSize || '0');
+                        if (tamanho >= 28) return t;
+                    }
+                    return '';
+                }"""
+            )
+            if isinstance(via_dom, str) and via_dom.isdigit() and 2 <= len(via_dom) <= 3:
+                return via_dom
+        except Exception:
+            pass
         return extrair_numero_mfa(self._texto_visivel_login())
+
+    def _log_tela_microsoft(self, motivo: str) -> None:
+        """Registra estado/URL/trecho da tela para diagnosticar MFA/FIDO parados."""
+        try:
+            estado = self._estado_login_microsoft()
+        except Exception:
+            estado = "?"
+        try:
+            url = (self._ler_url_atual() or "")[:160]
+        except Exception:
+            url = ""
+        texto = re.sub(r"\s+", " ", self._texto_visivel_login())[:220]
+        logger.warning(
+            "[PAP] Tela Microsoft (%s) matrícula=%s estado=%s url=%s texto=%s",
+            motivo,
+            self.matricula_pap,
+            estado,
+            url,
+            texto,
+        )
 
     def _publicar_tela_login(self) -> None:
         """Foto da tela depois da senha, para o modal de aprovação."""
@@ -1458,6 +1516,7 @@ class PAPNioAutomation:
         for seletor in (
             "#idBtn_Back",
             "#cancelButton",
+            "button#btnCancel",
             "a[id*='cancel']",
             "button:has-text('Cancelar')",
             "button:has-text('Cancel')",
@@ -1466,16 +1525,26 @@ class PAPNioAutomation:
             "a:has-text('Usar outra')",
             "a:has-text('Use a different')",
             "a:has-text('Outra forma')",
+            "button:has-text('Outra forma')",
+            "button:has-text('Use a different')",
+            "a:has-text('Sign in another way')",
+            "a:has-text('Entrar de outra')",
         ):
             try:
                 alvo = self.page.locator(seletor).first
-                if alvo.count():
-                    alvo.click(timeout=4000)
-                    logger.info(
-                        "[PAP] Cancelou Face/PIN/chave de segurança para %s.",
-                        self.matricula_pap,
-                    )
-                    return True
+                if not alvo.count():
+                    continue
+                try:
+                    if not alvo.is_visible(timeout=800):
+                        continue
+                except Exception:
+                    continue
+                alvo.click(timeout=4000)
+                logger.info(
+                    "[PAP] Cancelou Face/PIN/chave de segurança para %s.",
+                    self.matricula_pap,
+                )
+                return True
             except Exception:
                 continue
         try:
@@ -1583,25 +1652,30 @@ class PAPNioAutomation:
         parado_desde: Optional[float] = None
         diagnosticou = False
         recarregou = False
+        mfa_desde: Optional[float] = None
+        fido_falhas = 0
+        ultimo_progresso = 0.0
         diag_s = float(getattr(self, "_login_parado_diag_s", 12))
         reload_s = float(getattr(self, "_login_parado_reload_s", 25))
         espera = float(getattr(self, "_mfa_espera_segundos", ESPERA_APROVACAO_MFA_SEGUNDOS))
-        limite = time.monotonic() + espera
+        # Antes do MFA o limite é folgado; o relógio de 180s começa quando o Authenticator aparece.
+        limite = time.monotonic() + max(espera, 240.0)
         try:
             while time.monotonic() < limite:
                 estado = self._estado_login_microsoft()
+                agora = time.monotonic()
+                if (
+                    senha_enviada
+                    and estado in ("mfa", "fido", "kmsi", "aguardando", "outro")
+                    and agora - ultimo_progresso >= 20
+                ):
+                    ultimo_progresso = agora
+                    self._log_tela_microsoft(f"espera_{estado}")
                 if estado in ("aguardando", "outro"):
-                    agora = time.monotonic()
                     parado_desde = parado_desde or agora
                     if not diagnosticou and agora - parado_desde > diag_s:
                         diagnosticou = True
-                        texto = re.sub(r"\s+", " ", self._texto_visivel_login())[:300]
-                        logger.warning(
-                            "[PAP] Tela Microsoft não reconhecida para %s (url=%s): %s",
-                            self.matricula_pap,
-                            self._ler_url_atual()[:140],
-                            texto,
-                        )
+                        self._log_tela_microsoft("nao_reconhecida")
                         self._publicar_tela_login()
                     if not recarregou and not senha_enviada and agora - parado_desde > reload_s:
                         recarregou = True
@@ -1626,8 +1700,12 @@ class PAPNioAutomation:
                     continue
                 if estado == "fido":
                     if not self._cancelar_fido_microsoft():
+                        fido_falhas += 1
+                        if fido_falhas == 1 or fido_falhas % 5 == 0:
+                            self._log_tela_microsoft(f"fido_sem_cancelar_{fido_falhas}")
                         self.page.wait_for_timeout(1000)
                     else:
+                        fido_falhas = 0
                         self.page.wait_for_timeout(1500)
                     continue
                 if senha_enviada and estado not in ("pap_ok", "erro_credencial", "cadastro"):
@@ -1659,6 +1737,14 @@ class PAPNioAutomation:
                     self.page.wait_for_timeout(1200)
                     continue
                 if estado == "mfa":
+                    if mfa_desde is None:
+                        mfa_desde = agora
+                        limite = mfa_desde + espera
+                        logger.info(
+                            "[PAP] Relógio MFA de %ss iniciado para %s.",
+                            int(espera),
+                            self.matricula_pap,
+                        )
                     if not getattr(self, "_mfa_dispositivo_marcado", False):
                         self._mfa_dispositivo_marcado = self._marcar_lembrar_dispositivo_mfa()
                     numero = self._numero_mfa_visivel()
@@ -1666,10 +1752,17 @@ class PAPNioAutomation:
                     if (not avisou) or (numero and numero != numero_avisado):
                         avisou = True
                         numero_avisado = numero
-                        logger.info(
-                            "[PAP] Aguardando Authenticator de %s",
-                            self.matricula_pap,
-                        )
+                        if numero:
+                            logger.info(
+                                "[PAP] Aguardando Authenticator de %s (número=%s)",
+                                self.matricula_pap,
+                                numero,
+                            )
+                        else:
+                            logger.info(
+                                "[PAP] Aguardando Authenticator de %s",
+                                self.matricula_pap,
+                            )
                         try:
                             self._capture_screenshot("00_mfa_microsoft", forcar=True)
                         except Exception:
@@ -1707,6 +1800,8 @@ class PAPNioAutomation:
                     continue
                 self.page.wait_for_timeout(1000)
         except Exception as exc:
+            limpar_aviso_mfa(self.matricula_pap)
+            self._log_tela_microsoft(f"erro_{type(exc).__name__}")
             logger.error(
                 "[PAP] Erro no login Microsoft de %s: %s",
                 self.matricula_pap,
@@ -1719,6 +1814,8 @@ class PAPNioAutomation:
                 )
             return False, "Não foi possível concluir o login Microsoft. A senha não foi reenviada."
 
+        limpar_aviso_mfa(self.matricula_pap)
+        self._log_tela_microsoft("timeout_mfa" if senha_enviada else "timeout_login")
         if senha_enviada:
             return False, (
                 "O Microsoft Authenticator pediu aprovação e ela não chegou a tempo. "

@@ -173,6 +173,10 @@ class ClassificarTelaTests(SimpleTestCase):
     def test_numero_do_authenticator(self) -> None:
         texto = "Aprovar uma solicitação\n82"
         self.assertEqual(extrair_numero_mfa(texto), "82")
+        self.assertEqual(
+            extrair_numero_mfa("Approve a request on Microsoft Authenticator 31"),
+            "31",
+        )
         estado = classificar_tela_microsoft(
             url="https://login.microsoftonline.com/tenant/saml2",
             texto=texto,
@@ -180,6 +184,19 @@ class ClassificarTelaTests(SimpleTestCase):
             senha_visivel=False,
         )
         self.assertEqual(estado, "mfa")
+
+    def test_tela_fido_rosto_ou_impressao(self) -> None:
+        estado = classificar_tela_microsoft(
+            url="https://login.microsoftonline.com/common/login",
+            texto=(
+                "Vamos tentar fazer a verificação de outra maneira\n"
+                "Rosto ou impressão digital\n"
+                "Seu dispositivo abrirá uma janela de segurança."
+            ),
+            email_visivel=False,
+            senha_visivel=False,
+        )
+        self.assertEqual(estado, "fido")
 
     def test_senha_recusada_interrompe(self) -> None:
         estado = classificar_tela_microsoft(
@@ -264,8 +281,25 @@ class _PaginaMicrosoft:
             return None
         return None
 
-    def evaluate(self, _script: str):
-        self.avaliou_nao_mostrar = True
+    def evaluate(self, script: str):
+        baixo = (script or "").lower()
+        if any(
+            trecho in baixo
+            for trecho in (
+                "não perguntar",
+                "nao perguntar",
+                "dont ask",
+                "don't ask",
+                "não mostrar",
+                "nao mostrar",
+                "dont show",
+                "don't show",
+            )
+        ):
+            self.avaliou_nao_mostrar = True
+            return True
+        if "displaysign" in baixo or "fontSize" in script:
+            return ""
         return True
 
     def fill(self, seletor: str, valor: str, timeout: int = 0) -> None:
@@ -568,7 +602,9 @@ class LoginMicrosoftSemRepetirSenhaTests(SimpleTestCase):
         self.assertTrue(ok)
         self.assertEqual(len(gotos), 1)
         pap._publicar_tela_login.assert_called()
-        self.assertTrue(any("não reconhecida" in linha for linha in logs.output))
+        self.assertTrue(
+            any("nao_reconhecida" in linha or "não reconhecida" in linha for linha in logs.output)
+        )
 
     def test_tipo_de_conta_escolhe_corporativa(self) -> None:
         texto = (

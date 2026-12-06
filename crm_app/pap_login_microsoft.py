@@ -79,6 +79,13 @@ _FIDO = (
     "windows hello",
     "passkey",
     "face, fingerprint",
+    "face fingerprint",
+    "rosto ou impressão",
+    "rosto ou impressao",
+    "pin ou chave",
+    "hello for business",
+    "biometric",
+    "biometria",
 )
 
 _MFA = (
@@ -153,11 +160,23 @@ def storage_so_dispositivo_microsoft(dados: dict) -> dict | None:
 
 
 def extrair_numero_mfa(texto: str) -> str:
-    """Número de 2 dígitos que o Authenticator pede para digitar no celular."""
-    for linha in (texto or "").splitlines():
+    """Número de 2–3 dígitos que o Authenticator pede para confirmar no celular."""
+    bruto = texto or ""
+    for linha in bruto.splitlines():
         item = linha.strip()
-        if re.fullmatch(r"\d{2}", item):
+        if re.fullmatch(r"\d{2,3}", item):
             return item
+    # Título e número na mesma linha, sem confundir com "14 dias".
+    for m in re.finditer(
+        r"(?:aprov\w*|approve|authenticator|digite o n[uú]mero|enter the number)"
+        r".{0,60}?(?<!\d)(\d{2,3})(?!\d)"
+        r"|(?<!\d)(\d{2,3})(?!\d).{0,40}?(?:aprov\w*|approve|authenticator)",
+        bruto,
+        flags=re.I | re.S,
+    ):
+        numero = next((g for g in m.groups() if g), "")
+        if numero and numero not in {"14", "30", "60", "90"}:
+            return numero
     return ""
 
 
