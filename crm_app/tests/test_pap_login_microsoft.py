@@ -216,6 +216,34 @@ class ClassificarTelaTests(SimpleTestCase):
         )
         self.assertEqual(estado, "cadastro")
 
+    def test_pos_authenticator_vamos_manter_conta_e_cadastro_nao_mfa(self) -> None:
+        """Tela real do #1162: após aprovar, Microsoft pede outro método com Agora não."""
+        texto = (
+            "tt652271@vtalcorp.onmicrosoft.com "
+            "Vamos manter sua conta segura "
+            "Ajudaremos você a configurar outra forma de verificar sua identidade. "
+            "Agora não Termos de uso Privacidade e cookies"
+        )
+        estado = classificar_tela_microsoft(
+            url="https://login.microsoftonline.com/common/SAS/ProcessAuth",
+            texto=texto,
+            email_visivel=False,
+            senha_visivel=False,
+        )
+        self.assertEqual(estado, "cadastro")
+        # Continua MFA puro (Authenticator), sem a tela de segurança opcional.
+        estado_mfa = classificar_tela_microsoft(
+            url="https://login.microsoftonline.com/tenant/login",
+            texto=(
+                "Aprovar solicitação de entradas "
+                "Abra o aplicativo Authenticator e aprove a solicitação. "
+                "Insira o número, se solicitado. 93"
+            ),
+            email_visivel=False,
+            senha_visivel=False,
+        )
+        self.assertEqual(estado_mfa, "mfa")
+
 
 class _CaixaNaoMostrar:
     def __init__(self) -> None:
@@ -251,6 +279,30 @@ class _Campo:
         return None
 
 
+class _LocatorTexto:
+    def __init__(self, pagina: "_PaginaMicrosoft", seletor: str) -> None:
+        self._pagina = pagina
+        self._seletor = seletor
+        self.first = self
+
+    def count(self) -> int:
+        baixo = (self._seletor or "").lower()
+        texto = (self._pagina.texto or "").lower()
+        if "agora não" in baixo or "agora nao" in baixo or "not now" in baixo:
+            return 1 if ("agora não" in texto or "agora nao" in texto or "not now" in texto) else 0
+        return 0
+
+    def is_visible(self, timeout: int = 0) -> bool:
+        return self.count() > 0
+
+    def click(self, timeout: int = 0, force: bool = False) -> None:
+        self._pagina.clicks.append(self._seletor)
+        if self._pagina.fase == "cadastro_pular":
+            self._pagina.url = "https://pap.niointernet.com.br/administrativo/consulta-os"
+            self._pagina.texto = "Consulta"
+            self._pagina.fase = "pap"
+
+
 class _PaginaMicrosoft:
     def __init__(self) -> None:
         self.url = "https://login.microsoftonline.com/tenant/saml2"
@@ -264,9 +316,16 @@ class _PaginaMicrosoft:
         self._esperas_mfa = 0
         self.caixa_nao_mostrar = None
         self.avaliou_nao_mostrar = False
+        self.mfa_vai_para_cadastro = False
 
     def inner_text(self, _seletor: str) -> str:
         return self.texto
+
+    def locator(self, seletor: str) -> _LocatorTexto:
+        return _LocatorTexto(self, seletor)
+
+    def get_by_text(self, padrao, exact: bool = False) -> _LocatorTexto:
+        return _LocatorTexto(self, getattr(padrao, "pattern", str(padrao)))
 
     def query_selector(self, seletor: str):
         if seletor == 'input[name="loginfmt"]':
@@ -338,6 +397,15 @@ class _PaginaMicrosoft:
             return None
         self._esperas_mfa += 1
         if self._esperas_mfa >= 2:
+            if self.mfa_vai_para_cadastro:
+                self.url = "https://login.microsoftonline.com/common/SAS/ProcessAuth"
+                self.texto = (
+                    "Vamos manter sua conta segura "
+                    "Ajudaremos você a configurar outra forma de verificar sua identidade. "
+                    "Agora não"
+                )
+                self.fase = "cadastro_pular"
+                return None
             self.url = "https://pap.niointernet.com.br/administrativo/consulta-os"
             self.texto = "Consulta"
             self.fase = "pap"
@@ -429,6 +497,25 @@ class LoginMicrosoftSemRepetirSenhaTests(SimpleTestCase):
         self.assertNotIn("#idBtn_Back", pap.page.clicks)
         self.assertEqual(listar_avisos_mfa(), [])
         pap._capture_screenshot.assert_called()
+
+    def test_pos_mfa_clica_agora_nao_e_segue(self) -> None:
+        pagina = _PaginaMicrosoft()
+        pagina.mfa_vai_para_cadastro = True
+        pap = PAPNioAutomation("TT652271", "senha-teste")
+        pap.page = pagina  # type: ignore[assignment]
+        pap._capture_screenshot = Mock()  # type: ignore[method-assign]
+        pap._mfa_espera_segundos = 5
+
+        with self.assertLogs("crm_app.services_pap_nio", level="INFO") as logs:
+            ok, msg = pap._fazer_login_microsoft()
+
+        self.assertTrue(ok)
+        self.assertIn("sucesso", msg.lower())
+        self.assertTrue(
+            any("Agora não" in clique or "agora não" in clique.lower() for clique in pagina.clicks)
+        )
+        self.assertTrue(any("Agora não" in linha for linha in logs.output))
+        self.assertEqual(listar_avisos_mfa(), [])
 
     def test_campo_senha_visivel_no_email_nao_aperta_avancar_vazio(self) -> None:
         pagina = _PaginaMicrosoft()

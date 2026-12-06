@@ -1634,6 +1634,56 @@ class PAPNioAutomation:
         self._marcar_nao_mostrar_novamente()
         self.page.click("#idSIButton9", timeout=8000)
 
+    def _pular_cadastro_seguranca_microsoft(self) -> bool:
+        """Pula a tela pós-Authenticator de configurar outro método (Agora não)."""
+        if not self.page:
+            return False
+        for seletor in (
+            'button:has-text("Agora não")',
+            'button:has-text("Agora nao")',
+            'button:has-text("Not now")',
+            'button:has-text("Skip for now")',
+            'a:has-text("Agora não")',
+            'a:has-text("Agora nao")',
+            'a:has-text("Not now")',
+            'a:has-text("Skip for now")',
+            '[role="button"]:has-text("Agora não")',
+            '[role="button"]:has-text("Not now")',
+            'span:has-text("Agora não")',
+            'span:has-text("Not now")',
+        ):
+            try:
+                alvo = self.page.locator(seletor).first
+                if not alvo.count():
+                    continue
+                try:
+                    if not alvo.is_visible(timeout=800):
+                        continue
+                except Exception:
+                    continue
+                alvo.click(timeout=4000)
+                logger.info(
+                    "[PAP] Clicou Agora não na tela de segurança pós-Authenticator (%s).",
+                    self.matricula_pap,
+                )
+                return True
+            except Exception:
+                continue
+        try:
+            alvo = self.page.get_by_text(
+                re.compile(r"agora\s*n[aã]o|not\s*now|skip\s*for\s*now", re.I)
+            ).first
+            if alvo.count():
+                alvo.click(timeout=4000)
+                logger.info(
+                    "[PAP] Clicou Agora não (texto) na tela de segurança (%s).",
+                    self.matricula_pap,
+                )
+                return True
+        except Exception as exc:
+            logger.info("[PAP] Pular cadastro de segurança falhou: %s", type(exc).__name__)
+        return False
+
     def _fazer_login_microsoft(self) -> Tuple[bool, str]:
         """
         Login no Entra ID: e-mail da matrícula, senha uma vez, espera o Authenticator.
@@ -1726,6 +1776,12 @@ class PAPNioAutomation:
                         "para não bloquear a conta. Confira a senha do PAP dessa matrícula."
                     )
                 if estado == "cadastro":
+                    # Pós-MFA: "Vamos manter sua conta segura… Agora não" — pula e segue.
+                    # QR Code sem botão de pular continua sendo cadastro obrigatório.
+                    if self._pular_cadastro_seguranca_microsoft():
+                        limpar_aviso_mfa(self.matricula_pap)
+                        self.page.wait_for_timeout(1500)
+                        continue
                     limpar_aviso_mfa(self.matricula_pap)
                     return False, (
                         "Essa matrícula ainda não tem o Microsoft Authenticator cadastrado. "

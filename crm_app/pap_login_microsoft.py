@@ -50,6 +50,16 @@ _CADASTRO = (
     "mais informacoes necessarias",
     "keep your account secure",
     "mantenha sua conta segura",
+    # Pós-Authenticator: "Vamos manter sua conta segura… Agora não"
+    # (não confundir com MFA genérico "verificar sua identidade").
+    "vamos manter sua conta segura",
+    "manter sua conta segura",
+    "outra forma de verificar",
+    "configurar outra forma",
+    "ajudaremos você a configurar",
+    "ajudaremos voce a configurar",
+    "set up another way",
+    "help you set up",
     "scan the qr code",
     "escaneie o código qr",
     "escaneie o codigo qr",
