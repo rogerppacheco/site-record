@@ -3,18 +3,18 @@
 from __future__ import annotations
 
 import base64
+import json
 import logging
 import os
 import re
 import tempfile
+import threading
 import time
-
-from django.core.cache import cache
 
 logger = logging.getLogger(__name__)
 
-_CHAVE = "pap_mfa_avisos_v1"
-_TTL_SEGUNDOS = 180
+_TTL_SEGUNDOS = 300
+_AVISOS_LOCK = threading.Lock()
 
 
 def mensagem_aviso_mfa(matricula: str, numero: str = "") -> str:
@@ -38,18 +38,63 @@ def usuario_ve_aviso_mfa(user) -> bool:
     return bool(str(getattr(user, "senha_pap", "") or "").strip())
 
 
+def _caminho_avisos() -> str:
+    pasta = os.path.join(tempfile.gettempdir(), "pap_mfa")
+    os.makedirs(pasta, exist_ok=True)
+    return os.path.join(pasta, "avisos.json")
+
+
+def _ler_avisos() -> dict:
+    caminho = _caminho_avisos()
+    try:
+        if not os.path.isfile(caminho):
+            return {}
+        with open(caminho, encoding="utf-8") as arquivo:
+            dados = json.load(arquivo)
+        return dados if isinstance(dados, dict) else {}
+    except Exception:
+        return {}
+
+
+def _gravar_avisos(dados: dict) -> None:
+    caminho = _caminho_avisos()
+    temporario = caminho + ".tmp"
+    with open(temporario, "w", encoding="utf-8") as arquivo:
+        json.dump(dados, arquivo)
+    os.replace(temporario, caminho)
+
+
+def _avisos_vivos(dados: dict) -> dict:
+    agora = time.time()
+    vivos = {}
+    for chave, item in (dados or {}).items():
+        if not isinstance(item, dict):
+            continue
+        if agora - float(item.get("em") or 0) > _TTL_SEGUNDOS:
+            continue
+        vivos[chave] = item
+    return vivos
+
+
 def publicar_aviso_mfa(matricula: str, numero: str = "") -> None:
+    """Grava o aviso em arquivo.
+
+    O login roda na thread do Playwright. O cache do banco, a partir dessa
+    thread, não chega na tela. O arquivo no mesmo servidor chega.
+    """
     tt = (matricula or "").strip()
     if not tt:
         return
     try:
-        dados = cache.get(_CHAVE) or {}
-        dados[tt] = {
-            "matricula": tt,
-            "numero": (numero or "").strip(),
-            "mensagem": mensagem_aviso_mfa(tt, numero),
-        }
-        cache.set(_CHAVE, dados, _TTL_SEGUNDOS)
+        with _AVISOS_LOCK:
+            dados = _avisos_vivos(_ler_avisos())
+            dados[tt] = {
+                "matricula": tt,
+                "numero": (numero or "").strip(),
+                "mensagem": mensagem_aviso_mfa(tt, numero),
+                "em": time.time(),
+            }
+            _gravar_avisos(dados)
     except Exception:
         logger.warning("[PAP] Não foi possível publicar o aviso de MFA no CRM.")
 
@@ -57,15 +102,20 @@ def publicar_aviso_mfa(matricula: str, numero: str = "") -> None:
 def limpar_aviso_mfa(matricula: str = "") -> None:
     tt = (matricula or "").strip()
     try:
-        if not tt:
-            cache.delete(_CHAVE)
-            return
-        dados = cache.get(_CHAVE) or {}
-        dados.pop(tt, None)
-        if dados:
-            cache.set(_CHAVE, dados, _TTL_SEGUNDOS)
-        else:
-            cache.delete(_CHAVE)
+        with _AVISOS_LOCK:
+            if not tt:
+                caminho = _caminho_avisos()
+                if os.path.isfile(caminho):
+                    os.remove(caminho)
+                return
+            dados = _avisos_vivos(_ler_avisos())
+            dados.pop(tt, None)
+            if dados:
+                _gravar_avisos(dados)
+            else:
+                caminho = _caminho_avisos()
+                if os.path.isfile(caminho):
+                    os.remove(caminho)
     except Exception:
         logger.warning("[PAP] Não foi possível limpar o aviso de MFA no CRM.")
 
@@ -134,8 +184,16 @@ def limpar_tela_login(chave: str) -> None:
 
 def listar_avisos_mfa() -> list:
     try:
-        dados = cache.get(_CHAVE) or {}
+        with _AVISOS_LOCK:
+            dados = _avisos_vivos(_ler_avisos())
     except Exception:
         logger.warning("[PAP] Não foi possível ler os avisos de MFA no CRM.")
         return []
-    return list(dados.values())
+    saida = []
+    for item in dados.values():
+        saida.append({
+            "matricula": item.get("matricula") or "",
+            "numero": item.get("numero") or "",
+            "mensagem": item.get("mensagem") or "",
+        })
+    return saida

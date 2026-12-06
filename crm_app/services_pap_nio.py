@@ -5,6 +5,7 @@ Permite que vendedores autorizados realizem vendas pelo WhatsApp.
 """
 
 import base64
+import json
 import os
 import re
 import unicodedata
@@ -20,6 +21,7 @@ from crm_app.pap_login_microsoft import (
     classificar_tela_microsoft,
     email_acesso_microsoft,
     extrair_numero_mfa,
+    storage_so_dispositivo_microsoft,
 )
 from crm_app.pap_mfa_aviso import (
     limpar_aviso_mfa,
@@ -343,18 +345,52 @@ class PAPNioAutomation:
         """Garante que o diretório de sessões existe"""
         os.makedirs(STORAGE_STATE_DIR, exist_ok=True)
 
-    def _invalidar_storage_state(self) -> None:
-        """Remove cookies salvos do BO (evita sessão fantasma que cai no IdP V.tal)."""
+    def _invalidar_storage_state(self, *, preservar_microsoft: bool = False) -> None:
+        """Remove cookies salvos do BO.
+
+        Com preservar_microsoft, o cookie persistente da Microsoft fica no arquivo.
+        É ele que faz a próxima consulta entrar sem pedir o Authenticator de novo.
+        """
+        caminho = self.storage_state_path
+        if not caminho or not os.path.exists(caminho):
+            return
+        if preservar_microsoft and self._reescrever_storage_dispositivo():
+            logger.info(
+                "[PAP] Dispositivo Microsoft preservado: %s",
+                os.path.basename(caminho),
+            )
+            return
         try:
-            if self.storage_state_path and os.path.exists(self.storage_state_path):
-                os.remove(self.storage_state_path)
-                logger.info("[PAP] Storage state invalidado: %s", self.storage_state_path)
+            os.remove(caminho)
+            logger.info("[PAP] Storage state invalidado: %s", caminho)
         except OSError as exc:
             logger.warning("[PAP] Falha ao remover storage state: %s", exc)
 
+    def _reescrever_storage_dispositivo(self) -> bool:
+        caminho = self.storage_state_path
+        if not caminho or not os.path.exists(caminho):
+            return False
+        try:
+            with open(caminho, encoding="utf-8") as arquivo:
+                dados = json.load(arquivo)
+        except (OSError, ValueError):
+            return False
+        filtrado = storage_so_dispositivo_microsoft(dados)
+        if not filtrado:
+            return False
+        temporario = caminho + ".tmp"
+        try:
+            with open(temporario, "w", encoding="utf-8") as arquivo:
+                json.dump(filtrado, arquivo)
+            os.replace(temporario, caminho)
+            return True
+        except OSError as exc:
+            logger.warning("[PAP] Falha ao preservar o dispositivo Microsoft: %s", exc)
+            return False
+
     def _recriar_contexto_sem_storage(self) -> None:
         """Novo contexto sem cookies — após sessão expirada ou falha de login."""
-        self._invalidar_storage_state()
+        self._invalidar_storage_state(preservar_microsoft=True)
         if self.page:
             try:
                 self.page.close()
@@ -838,6 +874,10 @@ class PAPNioAutomation:
                 if not sucesso:
                     self._fechar_sessao()
                     return False, msg
+                try:
+                    self.context.storage_state(path=self.storage_state_path)
+                except Exception as e:
+                    logger.warning("[PAP] Erro ao salvar a sessão logo após o login: %s", e)
 
             # Cookies antigos podem “parecer” logados na home e cair no IdP ao abrir rota protegida.
             # Crédito: validar direto em novo-pedido (economiza goto Consulta OS + novo-pedido).
@@ -1411,6 +1451,70 @@ class PAPNioAutomation:
             logger.info("[PAP] Escolher conta corporativa falhou: %s", type(exc).__name__)
         return False
 
+    def _marcar_lembrar_dispositivo_mfa(self) -> bool:
+        """Marca 'Não perguntar novamente' na tela do Authenticator, se a Nio mostrar.
+
+        A caixa só existe quando o administrador da conta deixa lembrar o dispositivo.
+        Sem ela, cada login novo pede o celular. Não há como gravar o código no servidor.
+        """
+        if not self.page:
+            return False
+        for seletor in (
+            "#idChkBx_SAOTCAS_TD",
+            "#idChkBx_SAOTCC_TD",
+            "#idChkBx_SAOTCS_TD",
+            "input[name='RememberMe']",
+        ):
+            try:
+                caixa = self.page.query_selector(seletor)
+                if caixa and caixa.is_visible() and not caixa.is_checked():
+                    caixa.check()
+                    logger.info(
+                        "[PAP] Dispositivo marcado para não pedir o Authenticator de novo (%s).",
+                        self.matricula_pap,
+                    )
+                    return True
+                if caixa and caixa.is_visible() and caixa.is_checked():
+                    return True
+            except Exception:
+                continue
+        try:
+            marcado = self.page.evaluate(
+                """() => {
+                    const alvos = [
+                        'não perguntar novamente',
+                        'nao perguntar novamente',
+                        "don't ask again",
+                        'dont ask again',
+                    ];
+                    const norm = (t) => (t || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+                    const nos = Array.from(document.querySelectorAll('label, span, div'));
+                    for (const no of nos) {
+                        const texto = norm(no.innerText || no.textContent);
+                        if (!alvos.some((alvo) => texto.includes(alvo))) continue;
+                        if (texto.length > 80) continue;
+                        const raiz = no.closest('div') || no.parentElement || document.body;
+                        const caixa = raiz.querySelector(
+                            'input[type="checkbox"], [role="checkbox"]'
+                        );
+                        if (!caixa) return false;
+                        const ja = caixa.checked === true
+                            || caixa.getAttribute('aria-checked') === 'true';
+                        if (!ja) caixa.click();
+                        return true;
+                    }
+                    return false;
+                }"""
+            )
+            if marcado:
+                logger.info(
+                    "[PAP] Dispositivo marcado pelo texto da tela do Authenticator (%s).",
+                    self.matricula_pap,
+                )
+            return bool(marcado)
+        except Exception:
+            return False
+
     def _aceitar_manter_conectado(self) -> None:
         """Marca não mostrar de novo e clica em Sim. O Não fica em #idBtn_Back."""
         if not self.page:
@@ -1506,9 +1610,11 @@ class PAPNioAutomation:
                     self.page.wait_for_timeout(1200)
                     continue
                 if estado == "mfa":
+                    if not getattr(self, "_mfa_dispositivo_marcado", False):
+                        self._mfa_dispositivo_marcado = self._marcar_lembrar_dispositivo_mfa()
                     numero = self._numero_mfa_visivel()
+                    publicar_aviso_mfa(self.matricula_pap, numero)
                     if (not avisou) or (numero and numero != numero_avisado):
-                        publicar_aviso_mfa(self.matricula_pap, numero)
                         avisou = True
                         numero_avisado = numero
                         logger.info(
@@ -9941,8 +10047,9 @@ class PAPNioAutomation:
                     except Exception as e:
                         logger.debug("[PAP] Salvar storage no fechamento: %s", e)
                 else:
-                    # Sessão já caída no IdP: storage antigo só atrapalha o próximo run.
-                    self._invalidar_storage_state()
+                    # A sessão do PAP caiu. O cookie persistente da Microsoft fica,
+                    # para o próximo login não pedir o Authenticator de novo.
+                    self._invalidar_storage_state(preservar_microsoft=True)
 
             if self.page:
                 self.page.close()

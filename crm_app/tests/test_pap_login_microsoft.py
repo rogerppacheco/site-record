@@ -12,6 +12,7 @@ from crm_app.pap_login_microsoft import (
     classificar_tela_microsoft,
     email_acesso_microsoft,
     extrair_numero_mfa,
+    storage_so_dispositivo_microsoft,
 )
 from crm_app.pap_mfa_aviso import (
     limpar_aviso_mfa,
@@ -92,6 +93,66 @@ class ClassificarTelaTests(SimpleTestCase):
             senha_visivel=False,
         )
         self.assertEqual(estado, "kmsi")
+
+    def test_lembrar_dispositivo_conta_como_authenticator(self) -> None:
+        estado = classificar_tela_microsoft(
+            url="https://login.microsoftonline.com/tenant/saml2",
+            texto=(
+                "Aprovar solicitação de entrada\n"
+                "82\n"
+                "Não perguntar novamente por 14 dias"
+            ),
+            email_visivel=False,
+            senha_visivel=False,
+        )
+        self.assertEqual(estado, "mfa")
+
+    def test_cookie_persistente_fica_e_sessao_do_pap_sai(self) -> None:
+        filtrado = storage_so_dispositivo_microsoft({
+            "cookies": [
+                {
+                    "name": "ESTSAUTHPERSISTENT",
+                    "domain": ".login.microsoftonline.com",
+                    "value": "dispositivo",
+                },
+                {
+                    "name": "esctx",
+                    "domain": ".login.microsoftonline.com",
+                    "value": "tentativa",
+                },
+                {
+                    "name": "sessionid",
+                    "domain": "pap.niointernet.com.br",
+                    "value": "pap",
+                },
+            ],
+            "origins": [
+                {"origin": "https://pap.niointernet.com.br", "localStorage": []},
+                {
+                    "origin": "https://login.microsoftonline.com",
+                    "localStorage": [{"name": "a", "value": "b"}],
+                },
+            ],
+        })
+        self.assertIsNotNone(filtrado)
+        self.assertEqual(
+            [cookie["name"] for cookie in filtrado["cookies"]],
+            ["ESTSAUTHPERSISTENT"],
+        )
+        self.assertEqual(
+            filtrado["origins"][0]["origin"],
+            "https://login.microsoftonline.com",
+        )
+
+    def test_sem_cookie_persistente_nao_guarda_o_resto(self) -> None:
+        self.assertIsNone(
+            storage_so_dispositivo_microsoft({
+                "cookies": [
+                    {"name": "esctx", "domain": ".login.microsoftonline.com", "value": "x"},
+                ],
+                "origins": [],
+            })
+        )
 
     def test_numero_do_authenticator(self) -> None:
         texto = "Aprovar uma solicitação\n82"
@@ -236,6 +297,68 @@ class _PaginaMicrosoft:
 class LoginMicrosoftSemRepetirSenhaTests(SimpleTestCase):
     def tearDown(self) -> None:
         limpar_aviso_mfa()
+
+    def test_mfa_marca_nao_perguntar_de_novo(self) -> None:
+        pagina = _PaginaMicrosoft()
+        caixa = _CaixaNaoMostrar()
+        consulta_original = pagina.query_selector
+
+        def query(seletor: str):
+            if seletor == "#idChkBx_SAOTCAS_TD":
+                return caixa
+            return consulta_original(seletor)
+
+        pagina.query_selector = query  # type: ignore[method-assign]
+        pap = PAPNioAutomation("TT833888", "senha-teste")
+        pap.page = pagina  # type: ignore[assignment]
+        pap._capture_screenshot = Mock()  # type: ignore[method-assign]
+        pap._mfa_espera_segundos = 5
+
+        ok, _msg = pap._fazer_login_microsoft()
+
+        self.assertTrue(ok)
+        self.assertTrue(caixa.marcado)
+        self.assertFalse(pagina.avaliou_nao_mostrar)
+
+    def test_falha_de_sessao_preserva_o_dispositivo(self) -> None:
+        import json
+        import os
+        import tempfile
+
+        pap = PAPNioAutomation("TT833888", "senha-teste")
+        pasta = tempfile.mkdtemp()
+        caminho = os.path.join(pasta, "pap_session_TT833888.json")
+        pap.storage_state_path = caminho
+        with open(caminho, "w", encoding="utf-8") as arquivo:
+            json.dump(
+                {
+                    "cookies": [
+                        {
+                            "name": "ESTSAUTHPERSISTENT",
+                            "domain": ".login.microsoftonline.com",
+                            "value": "dispositivo",
+                        },
+                        {
+                            "name": "sessionid",
+                            "domain": "pap.niointernet.com.br",
+                            "value": "pap",
+                        },
+                    ],
+                    "origins": [],
+                },
+                arquivo,
+            )
+
+        pap._invalidar_storage_state(preservar_microsoft=True)
+
+        with open(caminho, encoding="utf-8") as arquivo:
+            dados = json.load(arquivo)
+        self.assertEqual(
+            [cookie["name"] for cookie in dados["cookies"]],
+            ["ESTSAUTHPERSISTENT"],
+        )
+        pap._invalidar_storage_state()
+        self.assertFalse(os.path.exists(caminho))
 
     def test_uma_senha_aviso_e_reconhece_aprovacao(self) -> None:
         pap = PAPNioAutomation("TT123456", "senha-teste")

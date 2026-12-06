@@ -5,7 +5,15 @@ from __future__ import annotations
 import re
 
 DOMINIO_EMAIL_PAP = "vtalcorp.onmicrosoft.com"
-ESPERA_APROVACAO_MFA_SEGUNDOS = 120
+ESPERA_APROVACAO_MFA_SEGUNDOS = 180
+
+# Cookies que a Microsoft grava quando a pessoa fica conectada e o dispositivo é lembrado.
+# esctx, buid e fpc são de uma tentativa no meio do caminho e não autenticam de novo.
+NOMES_COOKIE_DISPOSITIVO_MICROSOFT = frozenset({
+    "estsauthpersistent",
+    "estsauthlight",
+    "aadsso",
+})
 
 _ERROS_CREDENCIAL = (
     "password is incorrect",
@@ -78,6 +86,15 @@ _MFA = (
     "we’ll call",
     "vamos ligar",
     "atenda a chamada",
+    "solicitação de entrada",
+    "solicitacao de entrada",
+    "código de verificação",
+    "codigo de verificacao",
+    "verification code",
+    "não perguntar novamente",
+    "nao perguntar novamente",
+    "don't ask again",
+    "dont ask again",
 )
 
 
@@ -89,6 +106,37 @@ def email_acesso_microsoft(matricula: str) -> str:
     if "@" in bruto:
         return bruto
     return f"{bruto}@{DOMINIO_EMAIL_PAP}"
+
+
+def storage_so_dispositivo_microsoft(dados: dict) -> dict | None:
+    """
+    Deixa no arquivo de sessão só o que faz a Microsoft tratar o navegador como o mesmo dispositivo.
+
+    O cookie da sessão do PAP sai. O cookie persistente da Microsoft fica, para a próxima
+    consulta não pedir o Authenticator de novo enquanto a Nio aceitar o dispositivo.
+    """
+    if not isinstance(dados, dict):
+        return None
+    cookies = []
+    for cookie in dados.get("cookies") or []:
+        if not isinstance(cookie, dict):
+            continue
+        nome = str(cookie.get("name") or "").lower()
+        dominio = str(cookie.get("domain") or "").lower()
+        if "microsoft" not in dominio:
+            continue
+        if nome in NOMES_COOKIE_DISPOSITIVO_MICROSOFT:
+            cookies.append(cookie)
+    if not cookies:
+        return None
+    origens = []
+    for origem in dados.get("origins") or []:
+        if not isinstance(origem, dict):
+            continue
+        url = str(origem.get("origin") or "").lower()
+        if "login.microsoftonline.com" in url or "login.microsoft.com" in url:
+            origens.append(origem)
+    return {"cookies": cookies, "origins": origens}
 
 
 def extrair_numero_mfa(texto: str) -> str:

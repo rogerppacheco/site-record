@@ -679,6 +679,7 @@ class _SessaoPapUsuarioHolder:
             capture_screenshots=capture_screenshots,
             optimize_for_credit=optimize_fast,
         )
+        automacao.tela_login_chave = f"consulta-{(self.matricula or 'pap').strip()}"
         sucesso, msg = automacao.iniciar_sessao()
         if not sucesso:
             msg = msg or 'Falha ao logar no PAP.'
