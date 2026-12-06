@@ -561,6 +561,20 @@ PAP_SESSIONS_FALLBACK_DIRS = config('PAP_SESSIONS_FALLBACK_DIRS', default='')
 # TTL do blob de sessão no cache compartilhado (segundos). Default 14 dias.
 PAP_SESSIONS_CACHE_TTL = config('PAP_SESSIONS_CACHE_TTL', default=60 * 60 * 24 * 14, cast=int)
 
+# Renovação preventiva de sessão PAP (health-check no worker ocioso).
+PAP_SESSION_RENEW_ENABLED = config(
+    'PAP_SESSION_RENEW_ENABLED',
+    default=True,
+    cast=lambda v: str(v).lower() not in ('false', '0', 'no'),
+)
+PAP_SESSION_RENEW_INTERVAL_MINUTES = config(
+    'PAP_SESSION_RENEW_INTERVAL_MINUTES',
+    default=45,
+    cast=float,
+)
+# WhatsApp (um ou mais, vírgula) para receber o número do Authenticator na renovação.
+PAP_MFA_RENEW_WHATSAPP = config('PAP_MFA_RENEW_WHATSAPP', default='')
+
 
 # Gestão de Terceiros NIO (gestaodeterceiros.nashai.ai) → importação em Gestão de Usuários.
 # Login automático usa matrícula/senha PAP de um usuário com perfil Diretoria.

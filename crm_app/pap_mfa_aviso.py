@@ -49,32 +49,48 @@ def mensagem_aviso_mfa_whatsapp(matricula: str, numero: str = "") -> str:
     )
 
 
+def _destinos_whatsapp_mfa(telefone: str) -> list[str]:
+    """Aceita um telefone ou vários separados por vírgula/;."""
+    saida: list[str] = []
+    for parte in (telefone or "").replace(";", ",").split(","):
+        digitos = "".join(ch for ch in parte.strip() if ch.isdigit())
+        if digitos and digitos not in saida:
+            saida.append(digitos)
+    return saida
+
+
 def enviar_aviso_mfa_whatsapp(telefone: str, matricula: str, numero: str = "") -> bool:
     """Envia o número MFA ao operador no WhatsApp. Retorna True se disparou."""
-    destino = (telefone or "").strip()
-    if not destino:
+    destinos = _destinos_whatsapp_mfa(telefone)
+    if not destinos:
         return False
     try:
         from crm_app.whatsapp_service import WhatsAppService
 
-        ok, _ = WhatsAppService().enviar_mensagem_texto(
-            destino,
-            mensagem_aviso_mfa_whatsapp(matricula, numero),
-            variar=False,
-        )
-        if ok:
-            logger.info(
-                "[PAP] Aviso MFA enviado no WhatsApp para %s (matrícula=%s, número=%s).",
+        servico = WhatsAppService()
+        texto = mensagem_aviso_mfa_whatsapp(matricula, numero)
+        algum_ok = False
+        for destino in destinos:
+            ok, _ = servico.enviar_mensagem_texto(
                 destino,
-                (matricula or "").strip(),
-                (numero or "").strip() or "-",
+                texto,
+                variar=False,
             )
-        else:
-            logger.warning(
-                "[PAP] WhatsApp não confirmou o aviso MFA de %s.",
-                (matricula or "").strip(),
-            )
-        return bool(ok)
+            if ok:
+                algum_ok = True
+                logger.info(
+                    "[PAP] Aviso MFA enviado no WhatsApp para %s (matrícula=%s, número=%s).",
+                    destino,
+                    (matricula or "").strip(),
+                    (numero or "").strip() or "-",
+                )
+            else:
+                logger.warning(
+                    "[PAP] WhatsApp não confirmou o aviso MFA de %s para %s.",
+                    (matricula or "").strip(),
+                    destino,
+                )
+        return algum_ok
     except Exception:
         logger.warning(
             "[PAP] Não foi possível enviar o aviso de MFA no WhatsApp.",
@@ -89,7 +105,7 @@ def publicar_e_notificar_mfa(
     *,
     telefone_whatsapp: str = "",
 ) -> None:
-    """Grava o aviso do CRM e, se houver telefone, avisa no WhatsApp."""
+    """Grava o aviso do CRM e, se houver telefone(s), avisa no WhatsApp."""
     publicar_aviso_mfa(matricula, numero)
     if (telefone_whatsapp or "").strip():
         enviar_aviso_mfa_whatsapp(telefone_whatsapp, matricula, numero)

@@ -42,4 +42,13 @@ railway variable set PAP_SESSIONS_DIR=/data/pap_sessions --service site-record
 4. Após login OK: `Storage state preservado para reuso` + `espelhada no cache compartilhado`.
 5. No bot WhatsApp, se MFA pedir número: mensagem `PAP pediu Authenticator — número XX`.
 
+## Renovação preventiva (MFA)
+
+O worker `site-record-pap` (`run_pap_worker`), quando ocioso, faz health-check periódico
+das sessões dos robôs BO livres (`PAP_SESSION_RENEW_INTERVAL_MINUTES`, default 45).
+Se a Microsoft pedir Authenticator, o número vai ao CRM e ao WhatsApp em
+`PAP_MFA_RENEW_WHATSAPP` (um ou mais números, vírgula).
+
+Comando manual: `python manage.py renovar_sessoes_pap [--max N] [--force]`.
+
 As sessões sobrevivem a redeploys sem precisar de MFA de novo enquanto o cookie Microsoft do dispositivo permanecer válido.

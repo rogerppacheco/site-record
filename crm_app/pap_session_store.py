@@ -7,16 +7,21 @@ via Postgres), para o bot achar a sessão que a esteira gravou e vice-versa.
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import logging
 import os
 import shutil
-from typing import Iterable, List, Optional, Tuple
+from typing import Callable, Iterable, List, Optional, Tuple, TypeVar
 
 from django.conf import settings
 from django.core.cache import cache
+from django.core.exceptions import SynchronousOnlyOperation
+from django.db import close_old_connections
 
 logger = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
 
 _CACHE_PREFIX = "pap_session_state:"
 # Cookie Microsoft costuma durar dias/semanas; 14 dias cobre MFA raro.
@@ -108,9 +113,34 @@ def _gravar_json(caminho: str, dados: dict) -> bool:
         return False
 
 
-def _ler_cache(matricula: str) -> Optional[dict]:
+def _cache_em_thread_sync(fn: Callable[[], _T]) -> _T:
+    """DatabaseCache/ORM não pode rodar no contexto async do Playwright.
+
+    Em SynchronousOnlyOperation, executa em thread dedicada com conexões limpas.
+    """
+
+    def _runner() -> _T:
+        close_old_connections()
+        try:
+            return fn()
+        finally:
+            close_old_connections()
+
     try:
-        bruto = cache.get(_chave_cache(matricula))
+        return _runner()
+    except SynchronousOnlyOperation:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(_runner).result(timeout=20)
+
+
+def _ler_cache(matricula: str) -> Optional[dict]:
+    chave = _chave_cache(matricula)
+
+    def _get():
+        return cache.get(chave)
+
+    try:
+        bruto = _cache_em_thread_sync(_get)
     except Exception as exc:
         logger.warning("[PAP] Cache de sessão indisponível na leitura: %s", type(exc).__name__)
         return None
@@ -126,17 +156,29 @@ def _ler_cache(matricula: str) -> Optional[dict]:
 
 
 def _gravar_cache(matricula: str, dados: dict) -> bool:
-    try:
-        cache.set(_chave_cache(matricula), dados, timeout=_ttl_cache())
+    chave = _chave_cache(matricula)
+    ttl = _ttl_cache()
+
+    def _set():
+        cache.set(chave, dados, timeout=ttl)
         return True
+
+    try:
+        return bool(_cache_em_thread_sync(_set))
     except Exception as exc:
         logger.warning("[PAP] Cache de sessão indisponível na gravação: %s", type(exc).__name__)
         return False
 
 
 def _apagar_cache(matricula: str) -> None:
+    chave = _chave_cache(matricula)
+
+    def _delete():
+        cache.delete(chave)
+        return None
+
     try:
-        cache.delete(_chave_cache(matricula))
+        _cache_em_thread_sync(_delete)
     except Exception as exc:
         logger.warning("[PAP] Falha ao limpar cache de sessão: %s", type(exc).__name__)
 

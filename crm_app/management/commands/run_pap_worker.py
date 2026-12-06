@@ -91,6 +91,15 @@ class Command(BaseCommand):
                 )
                 if not job:
                     ciclos_sem_job += 1
+                    # Idle: renova no máximo 1 BO por intervalo (MFA preventivo).
+                    try:
+                        from crm_app.pap_session_renewal import tentar_renovacao_no_idle_worker
+
+                        if tentar_renovacao_no_idle_worker():
+                            force_close_db_connections()
+                    except Exception:
+                        logger.exception("[PAP_WORKER] Falha na renovação preventiva de sessão")
+                        force_close_db_connections()
                     time.sleep(intervalo)
                     continue
 
