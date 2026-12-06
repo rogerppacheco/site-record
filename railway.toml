@@ -1,4 +1,6 @@
 # Config do serviço web (site-record). Scheduler, PAP e webhook usam toml próprios.
+# A Consulta STATUS Esteira roda neste serviço (thread local + Playwright).
+# Volume + PAP_SESSIONS_DIR preservam cookies MFA entre lotes (já aplicados via Railway CLI).
 [build]
 builder = "DOCKERFILE"
 dockerfilePath = "Dockerfile"
@@ -8,3 +10,11 @@ healthcheckPath = "/health/"
 healthcheckTimeout = 120
 restartPolicyType = "ON_FAILURE"
 restartPolicyMaxRetries = 10
+
+# Volume persistente para storage_state das sessões PAP da esteira.
+[[mounts]]
+source = "site-record-volume"
+destination = "/data/pap_sessions"
+
+[env]
+PAP_SESSIONS_DIR = "/data/pap_sessions"
