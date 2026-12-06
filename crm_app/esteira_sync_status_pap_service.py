@@ -257,23 +257,76 @@ def _enviar_whatsapp_vendedor(venda) -> bool:
         return False
 
 
+# Limite prático do WhatsApp (~4096); margem para cabeçalho "Parte X/N".
+_WHATSAPP_MSG_MAX = 4000
+
+
+def _partir_mensagem_whatsapp(texto: str, max_chars: int = _WHATSAPP_MSG_MAX) -> List[str]:
+    """
+    Parte texto longo em mensagens sequenciais (por linha) sem truncar conteúdo.
+    Se couber em uma mensagem, devolve só ela; senão, prefixa _(Parte i/n)_.
+    """
+    texto = (texto or '').rstrip()
+    if not texto:
+        return []
+    if len(texto) <= max_chars:
+        return [texto]
+
+    limiar = max(500, max_chars - 24)
+    blocos: List[str] = []
+    atual: List[str] = []
+    tamanho = 0
+    for linha in texto.split('\n'):
+        extra = len(linha) + (1 if atual else 0)
+        if atual and tamanho + extra > limiar:
+            blocos.append('\n'.join(atual))
+            atual = [linha]
+            tamanho = len(linha)
+        else:
+            atual.append(linha)
+            tamanho += extra
+    if atual:
+        blocos.append('\n'.join(atual))
+
+    n = len(blocos)
+    if n <= 1:
+        return blocos
+    return [f'_(Parte {i}/{n})_\n{bloco}' for i, bloco in enumerate(blocos, 1)]
+
+
 def _enviar_relatorio_destinatarios(texto: str) -> int:
     from crm_app.whatsapp_service import WhatsAppService
 
     svc = WhatsAppService()
     enviados = 0
     vistos = set()
+    partes = _partir_mensagem_whatsapp(texto)
+    if not partes:
+        return 0
     for u in _usuarios_diretoria_backoffice_admin():
         for tel in _telefones_usuario(u):
             if tel in vistos:
                 continue
             vistos.add(tel)
-            try:
-                ok, _ = svc.enviar_mensagem_texto(tel, texto)
-                if ok:
-                    enviados += 1
-            except Exception as e:
-                logger.debug('[SYNC ESTEIRA] Falha relatório para %s: %s', u.username, e)
+            ok_tel = True
+            for idx, parte in enumerate(partes):
+                try:
+                    ok, _ = svc.enviar_mensagem_texto(tel, parte)
+                    if not ok:
+                        ok_tel = False
+                except Exception as e:
+                    ok_tel = False
+                    logger.debug(
+                        '[SYNC ESTEIRA] Falha relatório para %s (parte %s/%s): %s',
+                        u.username,
+                        idx + 1,
+                        len(partes),
+                        e,
+                    )
+                if idx + 1 < len(partes):
+                    time.sleep(0.8)
+            if ok_tel:
+                enviados += 1
     return enviados
 
 
@@ -294,18 +347,16 @@ def _montar_relatorio_final(execucao, detalhes: List[dict]) -> str:
     if atualizados:
         linhas.append('')
         linhas.append('*Atualizações:*')
-        for item in atualizados[:25]:
+        for item in atualizados:
             linhas.append(
                 f"• OS {item.get('os', '?')} — {item.get('status_anterior', '?')} → {item.get('status_novo', '?')}"
             )
-        if len(atualizados) > 25:
-            linhas.append(f'… e mais {len(atualizados) - 25}.')
     # Só erros finais (ignora a 1ª tentativa marcada como aguardando_retry).
     erros = [d for d in detalhes if d.get('erro') and not d.get('aguardando_retry')]
     if erros:
         linhas.append('')
         linhas.append('*Erros:*')
-        for item in erros[:15]:
+        for item in erros:
             err = re.sub(r'\s+', ' ', str(item.get('erro') or '?')).strip()
             linhas.append(f"• Venda #{item.get('venda_id')} OS {item.get('os', '?')}: {err[:120]}")
     ignorados = [d for d in detalhes if d.get('ignorado_sem_cpf')]
