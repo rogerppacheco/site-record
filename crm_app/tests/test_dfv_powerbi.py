@@ -196,10 +196,21 @@ class FormatacaoRespostaTest(SimpleTestCase):
     def test_sem_resultado(self):
         partes = formatar_resposta_dfv_powerbi("00000000", [])
         self.assertEqual(len(partes), 1)
-        self.assertIn("NENHUMA FACHADA", partes[0])
+        self.assertIn("CEP SEM FACHADA NO DFV", partes[0])
+        self.assertIn("funcionou", partes[0])
+        self.assertIn("não é falha do sistema", partes[0])
         self.assertIn("Power BI", partes[0])
         self.assertNotIn("Fachada", partes[0])
         self.assertIn("CDOE", partes[0])
+
+    def test_falha_tecnica_nao_parece_sem_viabilidade(self):
+        from crm_app.services.dfv_powerbi_service import mensagem_dfv_falha_powerbi
+
+        texto = mensagem_dfv_falha_powerbi(motivo="erro", contexto="DFV", alternativa="CDOE")
+        self.assertIn("Falha técnica no Power BI", texto)
+        self.assertIn("não significa", texto)
+        self.assertIn("CDOE", texto)
+        self.assertNotIn("SEM FACHADA", texto)
 
     def test_sem_viaveis_mostra_status(self):
         regs = [

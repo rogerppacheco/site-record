@@ -9546,6 +9546,7 @@ def processar_webhook_whatsapp(data, request=None):
                 consultar_fachadas_por_cep,
                 formatar_resposta_dfv_powerbi,
                 limpar_cep as limpar_cep_dfv,
+                mensagem_dfv_falha_powerbi,
             )
 
             if mensagem_limpa in ['CANCELAR', 'SAIR', 'PARAR']:
@@ -9586,25 +9587,29 @@ def processar_webhook_whatsapp(data, request=None):
                 partes = formatar_resposta_dfv_powerbi(cep_limpo, registros)
             except DfvPowerBiDisabled:
                 partes = [
-                    "⚠️ A consulta *DFV* (Power BI ao vivo) está temporariamente indisponível.\n"
-                    "Tente novamente em instantes ou use *CDOE* se souber o código do CDO."
+                    mensagem_dfv_falha_powerbi(
+                        motivo="disabled", contexto="DFV", alternativa="CDOE"
+                    )
                 ]
             except DfvPowerBiTimeout:
                 partes = [
-                    "❌ Não foi possível consultar o Power BI agora (tempo esgotado).\n"
-                    "Tente novamente em instantes ou use *CDOE* se souber o código do CDO."
+                    mensagem_dfv_falha_powerbi(
+                        motivo="timeout", contexto="DFV", alternativa="CDOE"
+                    )
                 ]
             except DfvPowerBiError as exc:
                 logger.warning("[Webhook] DFV Power BI erro CEP=%s: %s", cep_limpo, exc)
                 partes = [
-                    "❌ Não foi possível consultar o Power BI agora.\n"
-                    "Tente novamente em instantes ou use *CDOE* se souber o código do CDO."
+                    mensagem_dfv_falha_powerbi(
+                        motivo="erro", contexto="DFV", alternativa="CDOE"
+                    )
                 ]
             except Exception as exc:
                 logger.exception("[Webhook] DFV Power BI falha inesperada CEP=%s: %s", cep_limpo, exc)
                 partes = [
-                    "❌ Não foi possível consultar o Power BI agora.\n"
-                    "Tente novamente em instantes."
+                    mensagem_dfv_falha_powerbi(
+                        motivo="erro", contexto="DFV", alternativa="CDOE"
+                    )
                 ]
 
             sessao.etapa = 'inicial'
@@ -9642,6 +9647,7 @@ def processar_webhook_whatsapp(data, request=None):
                 limpar_codigo_cdo,
                 limpar_uf,
                 listar_cidades_cdoe,
+                mensagem_dfv_falha_powerbi,
                 montar_grupos_rua_cdoe,
                 resolver_cidade_escolhida,
             )
@@ -9862,8 +9868,9 @@ def processar_webhook_whatsapp(data, request=None):
                 sessao.save()
                 return _enviar_partes_cdoe(
                     [
-                        "⚠️ A consulta *CDOE* (Power BI ao vivo) está temporariamente indisponível.\n"
-                        "Tente novamente em instantes ou use *DFV* com o CEP."
+                        mensagem_dfv_falha_powerbi(
+                            motivo="disabled", contexto="CDOE", alternativa="DFV"
+                        )
                     ]
                 )
             except DfvPowerBiTimeout:
@@ -9872,8 +9879,9 @@ def processar_webhook_whatsapp(data, request=None):
                 sessao.save()
                 return _enviar_partes_cdoe(
                     [
-                        "❌ Não foi possível consultar o Power BI agora (tempo esgotado).\n"
-                        "Tente novamente em instantes ou use *DFV* com o CEP."
+                        mensagem_dfv_falha_powerbi(
+                            motivo="timeout", contexto="CDOE", alternativa="DFV"
+                        )
                     ]
                 )
             except DfvPowerBiError as exc:
@@ -9885,8 +9893,9 @@ def processar_webhook_whatsapp(data, request=None):
                 sessao.save()
                 return _enviar_partes_cdoe(
                     [
-                        "❌ Não foi possível consultar o Power BI agora.\n"
-                        "Tente novamente em instantes ou use *DFV* com o CEP."
+                        mensagem_dfv_falha_powerbi(
+                            motivo="erro", contexto="CDOE", alternativa="DFV"
+                        )
                     ]
                 )
             except Exception as exc:
@@ -9900,8 +9909,9 @@ def processar_webhook_whatsapp(data, request=None):
                 sessao.save()
                 return _enviar_partes_cdoe(
                     [
-                        "❌ Não foi possível consultar o Power BI agora.\n"
-                        "Tente novamente em instantes."
+                        mensagem_dfv_falha_powerbi(
+                            motivo="erro", contexto="CDOE", alternativa="DFV"
+                        )
                     ]
                 )
 

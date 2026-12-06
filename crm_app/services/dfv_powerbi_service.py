@@ -945,6 +945,52 @@ def _split_mensagem(texto: str, max_len: int = 3800) -> list[str]:
     return partes or [texto[:max_len]]
 
 
+def mensagem_dfv_sem_fachada(cep: str) -> str:
+    """Power BI respondeu OK, mas o CEP não tem fachada na base DFV."""
+    cep_limpo = limpar_cep(cep) or (cep or "").strip() or "—"
+    return (
+        f"❌ *CEP SEM FACHADA NO DFV*\n\n"
+        f"A consulta no Power BI *funcionou*, porém *não há fachadas* para o "
+        f"CEP *{cep_limpo}* na base DFV ao vivo (cobertura {COBERTURA_DFV_TXT}).\n\n"
+        f"Isso indica *sem cobertura/viabilidade DFV* nesse CEP "
+        f"— *não é falha do sistema*.\n\n"
+        f"Tente *Viabilidade* ou *CDOE* se souber o código do CDO."
+    )
+
+
+def mensagem_dfv_falha_powerbi(
+    *,
+    motivo: str = "erro",
+    contexto: str = "DFV",
+    alternativa: str = "CDOE",
+) -> str:
+    """Falha técnica ao falar com o Power BI (não confundir com CEP sem DFV)."""
+    ctx = (contexto or "DFV").strip() or "DFV"
+    alt = (alternativa or "").strip()
+    if motivo == "timeout":
+        titulo = "❌ *Falha técnica no Power BI* (tempo esgotado)"
+    elif motivo == "disabled":
+        titulo = f"⚠️ A consulta *{ctx}* (Power BI ao vivo) está temporariamente indisponível."
+    else:
+        titulo = "❌ *Falha técnica no Power BI*"
+
+    corpo = (
+        f"{titulo}\n\n"
+        f"Não conseguimos consultar a base *{ctx}* agora. "
+        f"*Isso não significa* que o CEP/CDO está sem viabilidade — "
+        f"a consulta simplesmente não completou.\n\n"
+        f"Tente novamente em instantes"
+    )
+    if alt:
+        corpo += f" ou use *{alt}*"
+        if alt.upper() == "CDOE":
+            corpo += " se souber o código do CDO"
+        elif alt.upper() == "DFV":
+            corpo += " com o CEP"
+    corpo += "."
+    return corpo
+
+
 def formatar_resposta_dfv_powerbi(
     cep: str,
     registros: list[dict[str, Any]],
@@ -957,14 +1003,7 @@ def formatar_resposta_dfv_powerbi(
     """
     cep_limpo = limpar_cep(cep)
     if not registros:
-        return [
-            (
-                f"❌ *NENHUMA FACHADA ENCONTRADA (Power BI)*\n\n"
-                f"Não encontramos fachadas para o CEP *{cep_limpo}* no DFV ao vivo "
-                f"(cobertura {COBERTURA_DFV_TXT}).\n"
-                f"Tente *Viabilidade* ou *CDOE* se souber o código do CDO."
-            )
-        ]
+        return [mensagem_dfv_sem_fachada(cep_limpo)]
 
     filtrados, so_viaveis = _filtrar_e_deduplicar(registros)
     primeiro = filtrados[0] if filtrados else registros[0]
