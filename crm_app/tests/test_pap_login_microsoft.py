@@ -6,7 +6,8 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 from django.contrib.auth.models import AnonymousUser
-from django.test import RequestFactory, SimpleTestCase, override_settings
+from django.test import SimpleTestCase, override_settings
+from rest_framework.test import APIRequestFactory, force_authenticate
 
 from crm_app.pap_login_microsoft import (
     classificar_tela_microsoft,
@@ -106,6 +107,21 @@ class ClassificarTelaTests(SimpleTestCase):
             senha_visivel=False,
         )
         self.assertEqual(estado, "mfa")
+
+    def test_tela_fido_face_pin(self) -> None:
+        estado = classificar_tela_microsoft(
+            url=(
+                "https://login.microsoft.com/tenant/bridge/fido"
+                "?cancelUrl=https%3a%2f%2flogin.microsoftonline.com%2ftenant"
+            ),
+            texto=(
+                "Detecção Facial, impressão digital, PIN ou chave de segurança\n"
+                "Seu dispositivo abrirá uma janela de segurança."
+            ),
+            email_visivel=False,
+            senha_visivel=False,
+        )
+        self.assertEqual(estado, "fido")
 
     def test_cookie_persistente_fica_e_sessao_do_pap_sai(self) -> None:
         filtrado = storage_so_dispositivo_microsoft({
@@ -647,14 +663,14 @@ class AvisoBoConectadoTests(SimpleTestCase):
         self.assertFalse(usuario_ve_aviso_mfa(AnonymousUser()))
 
         publicar_aviso_mfa("TT123456", "82")
-        fabrica = RequestFactory()
+        fabrica = APIRequestFactory()
         pedido_bo = fabrica.get("/api/crm/pap/mfa-pendente/")
-        pedido_bo.user = bo
+        force_authenticate(pedido_bo, user=bo)
         corpo = pap_mfa_pendente_view(pedido_bo)
         self.assertEqual(corpo.status_code, 200)
-        self.assertIn(b"TT123456", corpo.content)
+        self.assertEqual(corpo.data["pendentes"][0]["matricula"], "TT123456")
 
         pedido_vendedor = fabrica.get("/api/crm/pap/mfa-pendente/")
-        pedido_vendedor.user = vendedor
+        force_authenticate(pedido_vendedor, user=vendedor)
         corpo_vendedor = pap_mfa_pendente_view(pedido_vendedor)
-        self.assertIn(b'"pendentes": []', corpo_vendedor.content)
+        self.assertEqual(corpo_vendedor.data["pendentes"], [])

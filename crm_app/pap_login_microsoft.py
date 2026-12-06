@@ -68,6 +68,19 @@ _ESCOLHER_CONTA = (
     "escolher uma conta",
 )
 
+_FIDO = (
+    "detecção facial",
+    "deteccao facial",
+    "impressão digital",
+    "impressao digital",
+    "chave de segurança",
+    "chave de seguranca",
+    "security key",
+    "windows hello",
+    "passkey",
+    "face, fingerprint",
+)
+
 _MFA = (
     "authenticator",
     "approve a request",
@@ -191,6 +204,8 @@ def classificar_tela_microsoft(
         return "tipo_conta"
     if any(sinal in visivel for sinal in _ESCOLHER_CONTA):
         return "escolher_conta"
+    if "/bridge/fido" in url_l or any(sinal in visivel for sinal in _FIDO):
+        return "fido"
     if any(sinal in visivel for sinal in _MFA):
         return "mfa"
     if email_visivel and not _texto_pede_senha(visivel):

@@ -1451,6 +1451,49 @@ class PAPNioAutomation:
             logger.info("[PAP] Escolher conta corporativa falhou: %s", type(exc).__name__)
         return False
 
+    def _cancelar_fido_microsoft(self) -> bool:
+        """Sai da tela Face/PIN/chave. O robô headless não usa Windows Hello."""
+        if not self.page:
+            return False
+        for seletor in (
+            "#idBtn_Back",
+            "#cancelButton",
+            "a[id*='cancel']",
+            "button:has-text('Cancelar')",
+            "button:has-text('Cancel')",
+            "a:has-text('Cancelar')",
+            "a:has-text('Cancel')",
+            "a:has-text('Usar outra')",
+            "a:has-text('Use a different')",
+            "a:has-text('Outra forma')",
+        ):
+            try:
+                alvo = self.page.locator(seletor).first
+                if alvo.count():
+                    alvo.click(timeout=4000)
+                    logger.info(
+                        "[PAP] Cancelou Face/PIN/chave de segurança para %s.",
+                        self.matricula_pap,
+                    )
+                    return True
+            except Exception:
+                continue
+        try:
+            from urllib.parse import parse_qs, unquote, urlparse
+
+            consulta = parse_qs(urlparse(self._ler_url_atual()).query)
+            cancel_url = unquote((consulta.get("cancelUrl") or [""])[0] or "")
+            if cancel_url.startswith("http"):
+                self.page.goto(cancel_url, wait_until="domcontentloaded", timeout=20000)
+                logger.info(
+                    "[PAP] Saiu da tela Face/PIN pela URL de cancelamento (%s).",
+                    self.matricula_pap,
+                )
+                return True
+        except Exception as exc:
+            logger.info("[PAP] Cancelar FIDO falhou: %s", type(exc).__name__)
+        return False
+
     def _marcar_lembrar_dispositivo_mfa(self) -> bool:
         """Marca 'Não perguntar novamente' na tela do Authenticator, se a Nio mostrar.
 
@@ -1580,6 +1623,12 @@ class PAPNioAutomation:
                         self.page.wait_for_timeout(1500)
                     else:
                         self.page.wait_for_timeout(1000)
+                    continue
+                if estado == "fido":
+                    if not self._cancelar_fido_microsoft():
+                        self.page.wait_for_timeout(1000)
+                    else:
+                        self.page.wait_for_timeout(1500)
                     continue
                 if senha_enviada and estado not in ("pap_ok", "erro_credencial", "cadastro"):
                     self._publicar_tela_login()

@@ -149,7 +149,6 @@
         })();
     </script>
 
-    {% if user.is_authenticated and user.senha_pap or user.is_staff or user.is_superuser %}
     <div id="pap-mfa-aviso" hidden role="status" aria-live="assertive"
          style="position:fixed;left:16px;right:16px;bottom:16px;z-index:2000;background:#1e3a5f;color:#fff;padding:14px 16px;border-radius:10px;font-weight:600;box-shadow:0 8px 24px rgba(0,0,0,.25);"></div>
     <script>
@@ -160,25 +159,41 @@
                 var itens = (data && data.pendentes) || [];
                 if (!itens.length) {
                     box.hidden = true;
-                    box.textContent = '';
+                    box.innerHTML = '';
                     return;
                 }
                 box.hidden = false;
-                box.textContent = itens.map(function (item) { return item.mensagem; }).join(' ');
+                box.innerHTML = itens.map(function (item) {
+                    var numero = (item.numero || '').trim();
+                    var msg = item.mensagem || '';
+                    if (!numero) return '<div>' + msg + '</div>';
+                    return '<div style="display:flex;gap:16px;align-items:center;flex-wrap:wrap;">'
+                        + '<div style="font-size:2rem;line-height:1;letter-spacing:.08em;">' + numero + '</div>'
+                        + '<div style="flex:1;min-width:220px;">' + msg + '</div>'
+                        + '</div>';
+                }).join('');
             }
             function buscar() {
+                var token = '';
+                try { token = localStorage.getItem('accessToken') || ''; } catch (e) {}
+                if (!token) {
+                    pintar({ pendentes: [] });
+                    return;
+                }
                 fetch('/api/crm/pap/mfa-pendente/', {
                     credentials: 'same-origin',
-                    headers: { 'Accept': 'application/json' }
+                    headers: {
+                        'Accept': 'application/json',
+                        'Authorization': 'Bearer ' + token
+                    }
                 }).then(function (resposta) {
                     return resposta.ok ? resposta.json() : { pendentes: [] };
                 }).then(pintar).catch(function () {});
             }
             buscar();
-            setInterval(buscar, 4000);
+            setInterval(buscar, 2000);
         })();
     </script>
-    {% endif %}
 
     {% block extra_js %}{% endblock %}
 </body>
