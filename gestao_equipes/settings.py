@@ -555,6 +555,11 @@ PAP_SESSIONS_DIR = config(
     'PAP_SESSIONS_DIR',
     default=os.path.join(BASE_DIR, 'pap_sessions'),
 )
+# Paths extras no mesmo container (vírgula/;). Railway não compartilha volume entre
+# serviços — o espelho real entre esteira e bot é o cache Django (Postgres).
+PAP_SESSIONS_FALLBACK_DIRS = config('PAP_SESSIONS_FALLBACK_DIRS', default='')
+# TTL do blob de sessão no cache compartilhado (segundos). Default 14 dias.
+PAP_SESSIONS_CACHE_TTL = config('PAP_SESSIONS_CACHE_TTL', default=60 * 60 * 24 * 14, cast=int)
 
 
 # Gestão de Terceiros NIO (gestaodeterceiros.nashai.ai) → importação em Gestão de Usuários.

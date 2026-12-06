@@ -29,6 +29,72 @@ def mensagem_aviso_mfa(matricula: str, numero: str = "") -> str:
     return texto
 
 
+def mensagem_aviso_mfa_whatsapp(matricula: str, numero: str = "") -> str:
+    """Texto curto para o operador no WhatsApp (bot sem banner do CRM)."""
+    tt = (matricula or "").strip() or "PAP"
+    numero_limpo = (numero or "").strip()
+    if numero_limpo:
+        return (
+            f"🔐 *PAP pediu Authenticator*\n"
+            f"Matrícula: *{tt}*\n"
+            f"Número: *{numero_limpo}*\n\n"
+            "Abra o Microsoft Authenticator no celular, digite esse número e aprove. "
+            "O bot segue sozinho quando a aprovação entrar (válido por poucos minutos)."
+        )
+    return (
+        f"🔐 *PAP pediu Authenticator*\n"
+        f"Matrícula: *{tt}*\n\n"
+        "Abra o Microsoft Authenticator no celular e aprove a entrada. "
+        "O bot segue sozinho quando a aprovação entrar."
+    )
+
+
+def enviar_aviso_mfa_whatsapp(telefone: str, matricula: str, numero: str = "") -> bool:
+    """Envia o número MFA ao operador no WhatsApp. Retorna True se disparou."""
+    destino = (telefone or "").strip()
+    if not destino:
+        return False
+    try:
+        from crm_app.whatsapp_service import WhatsAppService
+
+        ok, _ = WhatsAppService().enviar_mensagem_texto(
+            destino,
+            mensagem_aviso_mfa_whatsapp(matricula, numero),
+            variar=False,
+        )
+        if ok:
+            logger.info(
+                "[PAP] Aviso MFA enviado no WhatsApp para %s (matrícula=%s, número=%s).",
+                destino,
+                (matricula or "").strip(),
+                (numero or "").strip() or "-",
+            )
+        else:
+            logger.warning(
+                "[PAP] WhatsApp não confirmou o aviso MFA de %s.",
+                (matricula or "").strip(),
+            )
+        return bool(ok)
+    except Exception:
+        logger.warning(
+            "[PAP] Não foi possível enviar o aviso de MFA no WhatsApp.",
+            exc_info=True,
+        )
+        return False
+
+
+def publicar_e_notificar_mfa(
+    matricula: str,
+    numero: str = "",
+    *,
+    telefone_whatsapp: str = "",
+) -> None:
+    """Grava o aviso do CRM e, se houver telefone, avisa no WhatsApp."""
+    publicar_aviso_mfa(matricula, numero)
+    if (telefone_whatsapp or "").strip():
+        enviar_aviso_mfa_whatsapp(telefone_whatsapp, matricula, numero)
+
+
 def usuario_ve_aviso_mfa(user) -> bool:
     """BO com senha do PAP, ou equipe interna, já logado no CRM."""
     if not getattr(user, "is_authenticated", False):

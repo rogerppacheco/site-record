@@ -18,3 +18,4 @@ destination = "/data/pap_sessions"
 
 [env]
 PAP_SESSIONS_DIR = "/data/pap_sessions"
+# Espelho entre esteira e site-record-pap: cache Django (Postgres). Fallback dirs opcional.

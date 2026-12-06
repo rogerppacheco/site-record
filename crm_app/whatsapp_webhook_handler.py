@@ -1051,6 +1051,7 @@ def _executar_analise_credito_background_impl(telefone: str, usuario_id: int, do
             headless=headless,
             capture_screenshots=capture_screenshots,
             optimize_for_credit=optimize_for_credit,
+            telefone_aviso_mfa=telefone,
         )
         t0 = time.time()
         sucesso, msg = automacao.iniciar_sessao()
@@ -1753,6 +1754,7 @@ def _executar_consulta_pedido_background(telefone: str, usuario_id: int, cpf: st
             vendedor_nome=f"Pedido-{usuario.username}",
             headless=headless,
             capture_screenshots=capture_screenshots,
+            telefone_aviso_mfa=telefone,
         )
         os_prioridade_crm = set()
 
@@ -1924,6 +1926,7 @@ def _executar_consulta_status_online_background(
             headless=headless,
             capture_screenshots=capture_screenshots,
             optimize_for_credit=optimize_fast,
+            telefone_aviso_mfa=telefone,
         )
         sucesso, msg = automacao.iniciar_sessao()
         if not sucesso:
@@ -2200,6 +2203,7 @@ def _executar_envio_link_pagamento_background(
             headless=headless,
             capture_screenshots=False,
             optimize_for_credit=getattr(settings, 'PAP_STATUS_FAST_MODE', True),
+            telefone_aviso_mfa=telefone,
         )
         sucesso, msg = automacao.iniciar_sessao()
         if not sucesso:
@@ -4376,6 +4380,7 @@ def _processar_etapa_venda(telefone: str, mensagem: str, sessao, etapa: str, web
                         headless=headless,
                         run_id=str(sess.id),
                         capture_screenshots=capture_screenshots or gravar_trace,
+                        telefone_aviso_mfa=telefone,
                     )
                     # 1) Login
                     sucesso_login, msg_login = automacao.iniciar_sessao()
@@ -5403,6 +5408,7 @@ def _processar_etapa_venda(telefone: str, mensagem: str, sessao, etapa: str, web
                     vendedor_nome=dados.get('vendedor_nome', ''),
                     headless=headless,
                     run_id=str(sessao.id),
+                    telefone_aviso_mfa=telefone,
                 )
                 sucesso_login, msg_login = automacao.iniciar_sessao()
                 if not sucesso_login:
@@ -6983,6 +6989,7 @@ def _executar_venda_pap_background(
             vendedor_nome=vendedor_nome,
             headless=headless,
             run_id=str(sessao_id),
+            telefone_aviso_mfa=telefone,
         )
         
         # Etapa 0: Iniciar sessão

@@ -26,9 +26,10 @@ from crm_app.pap_login_microsoft import (
 from crm_app.pap_mfa_aviso import (
     limpar_aviso_mfa,
     limpar_tela_login,
-    publicar_aviso_mfa,
+    publicar_e_notificar_mfa,
     publicar_tela_login,
 )
+from crm_app import pap_session_store
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +50,7 @@ PAP_VTAL_LOGIN_URL = "https://login.vtal.com/nidp/saml2/sso"
 PAP_NOVO_PEDIDO_URL = "https://pap.niointernet.com.br/administrativo/novo-pedido"
 PAP_CONSULTA_OS_URL = "https://pap.niointernet.com.br/administrativo/consulta-os"
 DEFAULT_TIMEOUT = 30000  # 30 segundos
-STORAGE_STATE_DIR = getattr(settings, 'PAP_SESSIONS_DIR', os.path.join(settings.BASE_DIR, 'pap_sessions'))
+STORAGE_STATE_DIR = pap_session_store.diretorio_principal()
 
 # Semáforo para limitar sessões PAP simultâneas (evita sobrecarga)
 _pap_semaphore = threading.Semaphore(2)  # Máximo 2 sessões simultâneas
@@ -283,6 +284,7 @@ class PAPNioAutomation:
         slow_mo: Optional[int] = None,
         record_trace: bool = False,
         url_pos_login: Optional[str] = None,
+        telefone_aviso_mfa: Optional[str] = None,
     ):
         """
         Inicializa a automação PAP.
@@ -297,6 +299,7 @@ class PAPNioAutomation:
             optimize_for_credit: Reduz esperas fixas no fluxo de consulta de crédito
             slow_mo: Milissegundos entre ações do Playwright (None = 300 se headless False, 0 se headless)
             record_trace: Se True, grava trace Playwright (inspect em trace.playwright.dev) sem exigir todos os screenshots
+            telefone_aviso_mfa: WhatsApp do operador para avisar o número do Authenticator
         """
         self.matricula_pap = matricula_pap
         self.senha_pap = senha_pap
@@ -314,6 +317,7 @@ class PAPNioAutomation:
         self.slow_mo = slow_mo
         self.record_trace = record_trace
         self.url_pos_login = url_pos_login
+        self.telefone_aviso_mfa = (telefone_aviso_mfa or "").strip() or None
 
         self.playwright = None  # sync_playwright instance; precisa .stop() para encerrar event loop
         self.browser: Optional[Browser] = None
@@ -335,15 +339,22 @@ class PAPNioAutomation:
         self._listener_vendedor_ativo: bool = False
         self._credito_apis_pos_avancar: set[str] = set()
 
-        # Storage state para manter cookies
-        self.storage_state_path = os.path.join(
-            STORAGE_STATE_DIR, 
-            f'pap_session_{self.matricula_pap}.json'
-        )
+        # Storage state para manter cookies (volume local + cache compartilhado)
+        self.storage_state_path = pap_session_store.caminho_sessao(self.matricula_pap)
     
     def _garantir_diretorio_sessoes(self):
         """Garante que o diretório de sessões existe"""
-        os.makedirs(STORAGE_STATE_DIR, exist_ok=True)
+        pap_session_store.garantir_diretorios()
+
+    def _persistir_storage_state(self) -> None:
+        """Salva o storage_state no volume e espelha no cache/fallbacks."""
+        if not self.context or not self.storage_state_path:
+            return
+        self.context.storage_state(path=self.storage_state_path)
+        pap_session_store.espelhar_arquivo_sessao(
+            self.matricula_pap,
+            self.storage_state_path,
+        )
 
     def _invalidar_storage_state(self, *, preservar_microsoft: bool = False) -> None:
         """Remove cookies salvos do BO.
@@ -352,19 +363,21 @@ class PAPNioAutomation:
         É ele que faz a próxima consulta entrar sem pedir o Authenticator de novo.
         """
         caminho = self.storage_state_path
-        if not caminho or not os.path.exists(caminho):
-            return
-        if preservar_microsoft and self._reescrever_storage_dispositivo():
-            logger.info(
-                "[PAP] Dispositivo Microsoft preservado: %s",
-                os.path.basename(caminho),
-            )
-            return
-        try:
-            os.remove(caminho)
-            logger.info("[PAP] Storage state invalidado: %s", caminho)
-        except OSError as exc:
-            logger.warning("[PAP] Falha ao remover storage state: %s", exc)
+        if preservar_microsoft and caminho and os.path.isfile(caminho):
+            if self._reescrever_storage_dispositivo():
+                logger.info(
+                    "[PAP] Dispositivo Microsoft preservado: %s",
+                    os.path.basename(caminho),
+                )
+                return
+        # Apaga o path desta instância e o espelho (fallbacks + cache).
+        if caminho and os.path.isfile(caminho):
+            try:
+                os.remove(caminho)
+                logger.info("[PAP] Storage state invalidado: %s", caminho)
+            except OSError as exc:
+                logger.warning("[PAP] Falha ao remover storage state: %s", exc)
+        pap_session_store.invalidar_sessao(self.matricula_pap)
 
     def _reescrever_storage_dispositivo(self) -> bool:
         caminho = self.storage_state_path
@@ -378,15 +391,17 @@ class PAPNioAutomation:
         filtrado = storage_so_dispositivo_microsoft(dados)
         if not filtrado:
             return False
+        # Mantém o path da instância (testes usam tempfile) e espelha depois.
         temporario = caminho + ".tmp"
         try:
             with open(temporario, "w", encoding="utf-8") as arquivo:
                 json.dump(filtrado, arquivo)
             os.replace(temporario, caminho)
-            return True
         except OSError as exc:
             logger.warning("[PAP] Falha ao preservar o dispositivo Microsoft: %s", exc)
             return False
+        pap_session_store.espelhar_arquivo_sessao(self.matricula_pap, caminho)
+        return True
 
     def _recriar_contexto_sem_storage(self) -> None:
         """Novo contexto sem cookies — após sessão expirada ou falha de login."""
@@ -781,8 +796,17 @@ class PAPNioAutomation:
                 launch_opts["slow_mo"] = int(_sm)
             self.browser = playwright.chromium.launch(**launch_opts)
             
-            # Tentar carregar sessão existente
-            storage_state = self.storage_state_path if os.path.exists(self.storage_state_path) else None
+            # Volume local, fallback dirs e cache compartilhado (esteira ↔ bot).
+            storage_state, origem_sessao = pap_session_store.preparar_sessao_para_login(
+                self.matricula_pap
+            )
+            self.storage_state_path = pap_session_store.caminho_sessao(self.matricula_pap)
+            if storage_state:
+                logger.info(
+                    "[PAP] Carregando storage_state de %s (origem=%s)",
+                    os.path.basename(storage_state),
+                    origem_sessao,
+                )
             
             self.context = self.browser.new_context(
                 user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -875,7 +899,7 @@ class PAPNioAutomation:
                     self._fechar_sessao()
                     return False, msg
                 try:
-                    self.context.storage_state(path=self.storage_state_path)
+                    self._persistir_storage_state()
                 except Exception as e:
                     logger.warning("[PAP] Erro ao salvar a sessão logo após o login: %s", e)
 
@@ -894,9 +918,9 @@ class PAPNioAutomation:
                 wait_timeout_ms=8000,
             )
 
-            # Salvar estado da sessão
+            # Salvar estado da sessão (volume + cache compartilhado entre serviços)
             try:
-                self.context.storage_state(path=self.storage_state_path)
+                self._persistir_storage_state()
             except Exception as e:
                 logger.warning(f"[PAP] Erro ao salvar estado da sessão: {e}")
             
@@ -1804,10 +1828,15 @@ class PAPNioAutomation:
                     if not getattr(self, "_mfa_dispositivo_marcado", False):
                         self._mfa_dispositivo_marcado = self._marcar_lembrar_dispositivo_mfa()
                     numero = self._numero_mfa_visivel()
-                    publicar_aviso_mfa(self.matricula_pap, numero)
+                    # CRM banner (esteira) + WhatsApp quando o bot passou telefone_aviso_mfa.
                     if (not avisou) or (numero and numero != numero_avisado):
                         avisou = True
                         numero_avisado = numero
+                        publicar_e_notificar_mfa(
+                            self.matricula_pap,
+                            numero,
+                            telefone_whatsapp=self.telefone_aviso_mfa or "",
+                        )
                         if numero:
                             logger.info(
                                 "[PAP] Aguardando Authenticator de %s (número=%s)",
@@ -1823,6 +1852,9 @@ class PAPNioAutomation:
                             self._capture_screenshot("00_mfa_microsoft", forcar=True)
                         except Exception:
                             pass
+                    else:
+                        # Mantém o banner do CRM vivo enquanto espera (TTL).
+                        publicar_e_notificar_mfa(self.matricula_pap, numero)
                     self.page.wait_for_timeout(2000)
                     continue
                 if estado == "email" and not email_enviado:
@@ -1873,9 +1905,13 @@ class PAPNioAutomation:
         limpar_aviso_mfa(self.matricula_pap)
         self._log_tela_microsoft("timeout_mfa" if senha_enviada else "timeout_login")
         if senha_enviada:
+            if self.telefone_aviso_mfa:
+                detalhe_aviso = "O número do Authenticator foi enviado neste WhatsApp."
+            else:
+                detalhe_aviso = "Quem está com o login de BO aberto no CRM recebe o aviso."
             return False, (
                 "O Microsoft Authenticator pediu aprovação e ela não chegou a tempo. "
-                "Quem está com o login de BO aberto no CRM recebe o aviso. "
+                f"{detalhe_aviso} "
                 "A senha não foi enviada de novo."
             )
         return False, "A tela de login da Microsoft não avançou. A senha não foi reenviada."
@@ -2165,7 +2201,7 @@ class PAPNioAutomation:
 
         self.logado = True
         try:
-            self.context.storage_state(path=self.storage_state_path)
+            self._persistir_storage_state()
         except Exception as e:
             logger.debug("[PAP] Salvar storage após relogin: %s", e)
 
@@ -10241,7 +10277,7 @@ class PAPNioAutomation:
                     self._invalidar_storage_state()
                 elif self._sessao_pap_autenticada():
                     try:
-                        self.context.storage_state(path=self.storage_state_path)
+                        self._persistir_storage_state()
                         logger.info(
                             "[PAP] Storage state preservado para reuso: %s",
                             os.path.basename(self.storage_state_path),

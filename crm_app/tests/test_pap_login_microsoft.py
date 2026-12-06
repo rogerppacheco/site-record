@@ -20,11 +20,13 @@ from crm_app.pap_mfa_aviso import (
     limpar_tela_login,
     listar_avisos_mfa,
     mensagem_aviso_mfa,
+    mensagem_aviso_mfa_whatsapp,
     obter_tela_login_b64,
     publicar_aviso_mfa,
     publicar_tela_login,
     usuario_ve_aviso_mfa,
 )
+from crm_app import pap_session_store
 from crm_app.pap_mfa_aviso_api import pap_mfa_pendente_view
 from crm_app.services_pap_nio import PAPNioAutomation
 
@@ -769,6 +771,12 @@ class AvisoBoConectadoTests(SimpleTestCase):
         self.assertIn("82", texto)
         self.assertIn("segue sozinho", texto)
 
+    def test_mensagem_whatsapp_destaca_numero(self) -> None:
+        texto = mensagem_aviso_mfa_whatsapp("TT652271", "18")
+        self.assertIn("TT652271", texto)
+        self.assertIn("*18*", texto)
+        self.assertIn("Authenticator", texto)
+
     def test_foto_da_tela_fica_disponivel_para_o_modal(self) -> None:
         publicar_tela_login("historico-73", b"foto-jpeg")
         self.assertEqual(
@@ -797,3 +805,79 @@ class AvisoBoConectadoTests(SimpleTestCase):
         force_authenticate(pedido_vendedor, user=vendedor)
         corpo_vendedor = pap_mfa_pendente_view(pedido_vendedor)
         self.assertEqual(corpo_vendedor.data["pendentes"], [])
+
+    def test_bot_envia_numero_mfa_no_whatsapp(self) -> None:
+        from unittest.mock import patch
+
+        pap = PAPNioAutomation(
+            "TT652271",
+            "senha-teste",
+            telefone_aviso_mfa="5511999998888",
+        )
+        pap.page = _PaginaMicrosoft()  # type: ignore[assignment]
+        pap._capture_screenshot = Mock()  # type: ignore[method-assign]
+        pap._mfa_espera_segundos = 5
+
+        with patch(
+            "crm_app.pap_mfa_aviso.enviar_aviso_mfa_whatsapp",
+            return_value=True,
+        ) as aviso_wa:
+            ok, _msg = pap._fazer_login_microsoft()
+
+        self.assertTrue(ok)
+        aviso_wa.assert_called()
+        args = aviso_wa.call_args[0]
+        self.assertEqual(args[0], "5511999998888")
+        self.assertEqual(args[1], "TT652271")
+        self.assertEqual(args[2], "82")
+
+
+@override_settings(CACHES=_CACHE)
+class SessaoCompartilhadaEntreAutomacoesTests(SimpleTestCase):
+    def test_cache_permite_reuso_entre_dirs(self) -> None:
+        import json
+        import os
+        import tempfile
+
+        from django.test import override_settings
+
+        primaria = tempfile.mkdtemp()
+        secundaria = tempfile.mkdtemp()
+        dados = {
+            "cookies": [
+                {
+                    "name": "ESTSAUTHPERSISTENT",
+                    "domain": ".login.microsoftonline.com",
+                    "value": "ok",
+                }
+            ],
+            "origins": [],
+        }
+
+        with override_settings(
+            PAP_SESSIONS_DIR=primaria,
+            PAP_SESSIONS_FALLBACK_DIRS=secundaria,
+            CACHES=_CACHE,
+        ):
+            self.assertTrue(pap_session_store.gravar_sessao_dados("TT652271", dados))
+            caminho_sec = pap_session_store.caminho_sessao("TT652271", secundaria)
+            self.assertTrue(os.path.isfile(caminho_sec))
+
+            # Simula outro serviço: só tem o cache, sem arquivo local.
+            os.remove(pap_session_store.caminho_sessao("TT652271", primaria))
+            os.remove(caminho_sec)
+            caminho, origem = pap_session_store.preparar_sessao_para_login("TT652271")
+            self.assertEqual(origem, "cache")
+            self.assertTrue(caminho and os.path.isfile(caminho))
+            with open(caminho, encoding="utf-8") as arquivo:
+                restaurado = json.load(arquivo)
+            self.assertEqual(
+                restaurado["cookies"][0]["name"],
+                "ESTSAUTHPERSISTENT",
+            )
+
+            caminho_vazio, origem_vazia = pap_session_store.preparar_sessao_para_login(
+                "TT000000"
+            )
+            self.assertIsNone(caminho_vazio)
+            self.assertEqual(origem_vazia, "nenhuma")

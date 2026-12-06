@@ -15,3 +15,4 @@ destination = "/data/pap_sessions"
 
 [env]
 PAP_SESSIONS_DIR = "/data/pap_sessions"
+# Mesmo path local; sync cross-serviço via cache Django (ver pap_session_store).
