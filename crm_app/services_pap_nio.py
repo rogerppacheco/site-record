@@ -404,8 +404,21 @@ class PAPNioAutomation:
         return True
 
     def _recriar_contexto_sem_storage(self) -> None:
-        """Novo contexto sem cookies — após sessão expirada ou falha de login."""
+        """Novo contexto sem JWT do PAP, mas com cookies de dispositivo Microsoft.
+
+        Antes descartava tudo e o segundo login no mesmo fluxo (ex.: crédito após
+        iniciar_sessao) pedia Authenticator de novo com outro número. Agora grava
+        o estado atual, mantém só o dispositivo Microsoft e recarrega no contexto.
+        """
+        if self.context and self.storage_state_path:
+            try:
+                self.context.storage_state(path=self.storage_state_path)
+            except Exception as exc:
+                logger.debug("[PAP] Não gravou storage antes do relogin: %s", type(exc).__name__)
         self._invalidar_storage_state(preservar_microsoft=True)
+        storage_ms = None
+        if self.storage_state_path and os.path.isfile(self.storage_state_path):
+            storage_ms = self.storage_state_path
         if self.page:
             try:
                 self.page.close()
@@ -416,11 +429,18 @@ class PAPNioAutomation:
                 self.context.close()
             except Exception:
                 pass
-        self.context = self.browser.new_context(
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-            viewport={"width": 1280, "height": 960},
-            locale="pt-BR",
-        )
+        ctx_opts: Dict[str, Any] = {
+            "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            "viewport": {"width": 1280, "height": 960},
+            "locale": "pt-BR",
+        }
+        if storage_ms:
+            ctx_opts["storage_state"] = storage_ms
+            logger.info(
+                "[PAP] Relogin reusa cookies Microsoft do dispositivo (%s).",
+                self.matricula_pap,
+            )
+        self.context = self.browser.new_context(**ctx_opts)
         self.page = self.context.new_page()
         self.page.set_default_timeout(25000)
 

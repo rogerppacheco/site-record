@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import json
+import tempfile
+from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
 
@@ -95,6 +98,59 @@ class PAPReloginTests(SimpleTestCase):
                 "https://pap.niointernet.com.br/administrativo/consulta-os",
             ],
         )
+
+    def test_relogin_recarrega_cookies_microsoft_preservados(self) -> None:
+        """Evita 2º Authenticator no mesmo fluxo: novo contexto traz o dispositivo MS."""
+        with tempfile.TemporaryDirectory() as tmp:
+            caminho = Path(tmp) / "pap_session_TT828421.json"
+            caminho.write_text(
+                json.dumps(
+                    {
+                        "cookies": [
+                            {
+                                "name": "ESTSAUTHPERSISTENT",
+                                "value": "ms-device",
+                                "domain": ".login.microsoftonline.com",
+                                "path": "/",
+                            },
+                            {
+                                "name": "pap_jwt",
+                                "value": "expirado",
+                                "domain": "pap.niointernet.com.br",
+                                "path": "/",
+                            },
+                        ],
+                        "origins": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            pap = PAPNioAutomation("TT828421", "senha")
+            pap.storage_state_path = str(caminho)
+            contexto_antigo = FakeContext()
+            browser = FakeBrowser()
+            pap.browser = browser  # type: ignore[assignment]
+            pap.context = contexto_antigo  # type: ignore[assignment]
+            pap.page = contexto_antigo.page  # type: ignore[assignment]
+            pap._fechar_modal_sessao_expirada = Mock()  # type: ignore[method-assign]
+            pap._aguardar_pagina_estavel = Mock()  # type: ignore[method-assign]
+            pap._fazer_login = Mock(return_value=(True, "ok"))  # type: ignore[method-assign]
+            pap._sessao_pap_autenticada = Mock(return_value=True)  # type: ignore[method-assign]
+            pap._esta_no_idp_vtal = Mock(return_value=False)  # type: ignore[method-assign]
+            pap._persistir_storage_state = Mock()  # type: ignore[method-assign]
+
+            ok, _ = pap._relogin_pap(PAP_NOVO_PEDIDO_URL)
+
+            self.assertTrue(ok)
+            self.assertEqual(len(browser.new_context_calls), 1)
+            self.assertEqual(
+                browser.new_context_calls[0].get("storage_state"),
+                str(caminho),
+            )
+            salvos = json.loads(caminho.read_text(encoding="utf-8"))
+            nomes = {c["name"].lower() for c in salvos.get("cookies") or []}
+            self.assertIn("estsauthpersistent", nomes)
+            self.assertNotIn("pap_jwt", nomes)
 
     def test_fechar_sessao_preserva_storage_sem_logout(self) -> None:
         pap = PAPNioAutomation("matricula", "senha")
