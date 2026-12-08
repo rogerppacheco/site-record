@@ -2248,17 +2248,71 @@ class PAPNioAutomation:
             "Use um BO com login senha sem FAST PASS ou aprove no app e tente de novo."
         )
 
+    def _aplicar_target_apos_relogin(self, target_url: Optional[str]) -> Tuple[bool, str]:
+        """Navega para a rota protegida após login e valida que não voltou ao IdP."""
+        if not target_url:
+            return True, "Sessão restaurada com sucesso."
+        try:
+            self.page.goto(target_url, wait_until="domcontentloaded", timeout=30000)
+            self.page.wait_for_timeout(400 if self.optimize_for_credit else 1500)
+        except Exception as e:
+            logger.warning("[PAP] goto após relogin: %s", e)
+        if self._esta_no_idp_vtal() or not self._sessao_pap_autenticada():
+            self.logado = False
+            if self._pagina_login_vtal_travada(url=(self.page.url or "") if self.page else ""):
+                return False, self._mensagem_falha_login_vtal()
+            return False, "Relogin OK, mas a rota protegida voltou ao login V.tal."
+        return True, "Sessão restaurada com sucesso."
+
     def _relogin_pap(self, target_url: Optional[str] = None) -> Tuple[bool, str]:
         """
-        Força login limpo (sem cookies) e, se informado, navega para target_url
-        validando que não caiu de novo no IdP V.tal.
+        Restaura sessão no IdP.
+
+        1) Tenta login no contexto atual (mantém cookies Microsoft) — evita 2º MFA
+           no mesmo fluxo (STATUS/crédito pedindo dois números seguidos).
+        2) Se falhar, recria o contexto preservando só o dispositivo Microsoft.
         """
         logger.warning("[PAP] Relogin automático (url atual=%s)", (self.page.url or "")[:120] if self.page else "-")
         self._fechar_modal_sessao_expirada()
+
+        # Soft: já estamos no Microsoft/V.tal com o mesmo browser — não joga MFA fora.
         try:
-            # Apagar apenas o arquivo de storage não remove cookies/JWT do contexto
-            # já aberto. A V.tal continuava recebendo a sessão expirada e entrava
-            # em um ciclo PAP → IdP → PAP → IdP.
+            candidata_suave = bool(
+                self.page
+                and (
+                    self._esta_no_idp_vtal()
+                    or self._sessao_expirada_detectada()
+                    or self._formulario_login_visivel()
+                )
+            )
+        except Exception:
+            candidata_suave = bool(self.page and self._esta_no_idp_vtal())
+        if candidata_suave:
+            try:
+                ok_soft, msg_soft = self._fazer_login()
+                if ok_soft and self._sessao_pap_autenticada():
+                    self.logado = True
+                    try:
+                        self._persistir_storage_state()
+                    except Exception as e:
+                        logger.debug("[PAP] Salvar storage após relogin suave: %s", e)
+                    logger.info(
+                        "[PAP] Relogin suave OK para %s (sem recriar contexto).",
+                        self.matricula_pap,
+                    )
+                    return self._aplicar_target_apos_relogin(target_url)
+                logger.info(
+                    "[PAP] Relogin suave insuficiente (%s) — tentando contexto limpo.",
+                    (msg_soft or "")[:120],
+                )
+            except Exception as e:
+                logger.info(
+                    "[PAP] Relogin suave falhou (%s) — tentando contexto limpo.",
+                    type(e).__name__,
+                )
+
+        try:
+            # Hard: remove JWT/PAP do contexto; mantém cookies de dispositivo Microsoft.
             self._recriar_contexto_sem_storage()
             self.page.goto(PAP_LOGIN_URL, wait_until="domcontentloaded", timeout=30000)
             self._aguardar_pagina_estavel()
@@ -2280,19 +2334,7 @@ class PAPNioAutomation:
         except Exception as e:
             logger.debug("[PAP] Salvar storage após relogin: %s", e)
 
-        if target_url:
-            try:
-                self.page.goto(target_url, wait_until="domcontentloaded", timeout=30000)
-                self.page.wait_for_timeout(400 if self.optimize_for_credit else 1500)
-            except Exception as e:
-                logger.warning("[PAP] goto após relogin: %s", e)
-            if self._esta_no_idp_vtal() or not self._sessao_pap_autenticada():
-                self.logado = False
-                if self._pagina_login_vtal_travada(url=(self.page.url or "") if self.page else ""):
-                    return False, self._mensagem_falha_login_vtal()
-                return False, "Relogin OK, mas a rota protegida voltou ao login V.tal."
-
-        return True, "Sessão restaurada com sucesso."
+        return self._aplicar_target_apos_relogin(target_url)
 
     def _mensagem_senha_pap_expirada(self) -> str:
         mat = (self.matricula_pap or "").strip() or "este login"

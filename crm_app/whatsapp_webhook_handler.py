@@ -1919,6 +1919,7 @@ def _executar_consulta_status_online_background(
         headless = getattr(settings, 'PAP_HEADLESS', True)
         capture_screenshots = getattr(settings, 'PAP_CAPTURE_SCREENSHOTS', False)
         optimize_fast = getattr(settings, 'PAP_STATUS_FAST_MODE', True)
+        from crm_app.services_pap_nio import PAP_CONSULTA_OS_URL
         automacao = PAPNioAutomation(
             matricula_pap=bo_usuario.matricula_pap,
             senha_pap=bo_usuario.senha_pap,
@@ -1927,6 +1928,8 @@ def _executar_consulta_status_online_background(
             capture_screenshots=capture_screenshots,
             optimize_for_credit=optimize_fast,
             telefone_aviso_mfa=telefone,
+            # STATUS consulta OS — não validar em novo-pedido (dispara MFA extra).
+            url_pos_login=PAP_CONSULTA_OS_URL,
         )
         sucesso, msg = automacao.iniciar_sessao()
         if not sucesso:
@@ -2196,6 +2199,7 @@ def _executar_envio_link_pagamento_background(
             cpf_limpo[:3] if cpf_limpo else "",
         )
         headless = getattr(settings, 'PAP_HEADLESS', True)
+        from crm_app.services_pap_nio import PAP_CONSULTA_OS_URL
         automacao = PAPNioAutomation(
             matricula_pap=bo_usuario.matricula_pap,
             senha_pap=bo_usuario.senha_pap,
@@ -2204,6 +2208,7 @@ def _executar_envio_link_pagamento_background(
             capture_screenshots=False,
             optimize_for_credit=getattr(settings, 'PAP_STATUS_FAST_MODE', True),
             telefone_aviso_mfa=telefone,
+            url_pos_login=PAP_CONSULTA_OS_URL,
         )
         sucesso, msg = automacao.iniciar_sessao()
         if not sucesso:

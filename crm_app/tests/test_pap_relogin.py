@@ -99,6 +99,31 @@ class PAPReloginTests(SimpleTestCase):
             ],
         )
 
+    def test_relogin_suave_no_idp_nao_recria_contexto(self) -> None:
+        """STATUS/crédito: 2ª queda no Microsoft reusa o browser (sem novo MFA por wipe)."""
+        pap = PAPNioAutomation("TT828421", "senha")
+        contexto = FakeContext()
+        browser = FakeBrowser()
+        pap.browser = browser  # type: ignore[assignment]
+        pap.context = contexto  # type: ignore[assignment]
+        pap.page = contexto.page  # type: ignore[assignment]
+        pap._fechar_modal_sessao_expirada = Mock()  # type: ignore[method-assign]
+        pap._esta_no_idp_vtal = Mock(side_effect=[True, False, False])  # type: ignore[method-assign]
+        pap._sessao_expirada_detectada = Mock(return_value=False)  # type: ignore[method-assign]
+        pap._formulario_login_visivel = Mock(return_value=False)  # type: ignore[method-assign]
+        pap._fazer_login = Mock(return_value=(True, "ok"))  # type: ignore[method-assign]
+        pap._sessao_pap_autenticada = Mock(return_value=True)  # type: ignore[method-assign]
+        pap._persistir_storage_state = Mock()  # type: ignore[method-assign]
+        pap._aguardar_pagina_estavel = Mock()  # type: ignore[method-assign]
+
+        ok, msg = pap._relogin_pap(PAP_NOVO_PEDIDO_URL)
+
+        self.assertTrue(ok)
+        self.assertEqual(msg, "Sessão restaurada com sucesso.")
+        pap._fazer_login.assert_called_once()
+        self.assertEqual(len(browser.new_context_calls), 0)
+        self.assertIs(pap.context, contexto)
+
     def test_relogin_recarrega_cookies_microsoft_preservados(self) -> None:
         """Evita 2º Authenticator no mesmo fluxo: novo contexto traz o dispositivo MS."""
         with tempfile.TemporaryDirectory() as tmp:
