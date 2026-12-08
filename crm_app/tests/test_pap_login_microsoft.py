@@ -246,6 +246,20 @@ class ClassificarTelaTests(SimpleTestCase):
         )
         self.assertEqual(estado_mfa, "mfa")
 
+    def test_escolha_forma_de_entrar_nao_e_mfa_ainda(self) -> None:
+        """Lista Authenticator/senha — precisa clicar no método antes do número."""
+        estado = classificar_tela_microsoft(
+            url="https://login.microsoftonline.com/tenant/saml2",
+            texto=(
+                "Escolha uma forma de entrar "
+                "Aprovar uma solicitação em meu aplicativo Microsoft Authenticator "
+                "Usar minha senha"
+            ),
+            email_visivel=False,
+            senha_visivel=False,
+        )
+        self.assertEqual(estado, "escolher_metodo")
+
 
 class _CaixaNaoMostrar:
     def __init__(self) -> None:

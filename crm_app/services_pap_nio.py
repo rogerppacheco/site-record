@@ -1533,6 +1533,54 @@ class PAPNioAutomation:
             logger.info("[PAP] Escolher conta corporativa falhou: %s", type(exc).__name__)
         return False
 
+    def _escolher_metodo_authenticator(self) -> bool:
+        """Na tela 'Escolha uma forma de entrar', dispara o push/number matching do Authenticator."""
+        if not self.page:
+            return False
+        for seletor in (
+            '[data-value="PhoneAppNotification"]',
+            '#idDiv_SAOTCS_Proofs [data-value="PhoneAppNotification"]',
+            'div[data-value="PhoneAppNotification"]',
+            '#idDiv_SAOTCS_Proofs a',
+            '#idDiv_SAOTCS_Proofs div[role="button"]',
+        ):
+            try:
+                alvo = self.page.locator(seletor).first
+                if not alvo.count():
+                    continue
+                try:
+                    if not alvo.is_visible(timeout=800):
+                        continue
+                except Exception:
+                    continue
+                alvo.click(timeout=5000)
+                logger.info(
+                    "[PAP] Escolheu método Authenticator (seletor) para %s.",
+                    self.matricula_pap,
+                )
+                return True
+            except Exception:
+                continue
+        try:
+            alvo = self.page.get_by_text(
+                re.compile(
+                    r"aprovar (uma )?solicita[cç][aã]o.*authenticator|"
+                    r"approve (a )?request.*authenticator|"
+                    r"microsoft authenticator",
+                    re.I,
+                )
+            ).first
+            if alvo.count():
+                alvo.click(timeout=5000)
+                logger.info(
+                    "[PAP] Escolheu método Authenticator (texto) para %s.",
+                    self.matricula_pap,
+                )
+                return True
+        except Exception as exc:
+            logger.info("[PAP] Escolher método Authenticator falhou: %s", type(exc).__name__)
+        return False
+
     def _cancelar_fido_microsoft(self) -> bool:
         """Sai da tela Face/PIN/chave. O robô headless não usa Windows Hello."""
         if not self.page:
@@ -1770,6 +1818,13 @@ class PAPNioAutomation:
                     if self._escolher_conta_corporativa():
                         self.page.wait_for_timeout(1500)
                     else:
+                        self.page.wait_for_timeout(1000)
+                    continue
+                if estado == "escolher_metodo":
+                    if self._escolher_metodo_authenticator():
+                        self.page.wait_for_timeout(1500)
+                    else:
+                        self._log_tela_microsoft("escolher_metodo_sem_clique")
                         self.page.wait_for_timeout(1000)
                     continue
                 if estado == "fido":

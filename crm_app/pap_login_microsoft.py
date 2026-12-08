@@ -78,6 +78,16 @@ _ESCOLHER_CONTA = (
     "escolher uma conta",
 )
 
+# "Escolha uma forma de entrar" — lista Authenticator / senha antes do push.
+_ESCOLHER_METODO = (
+    "escolha uma forma de entrar",
+    "choose a way to sign in",
+    "choose how to verify",
+    "escolha como verificar",
+    "verify your identity in another way",
+    "verificar sua identidade de outra forma",
+)
+
 _FIDO = (
     "detecção facial",
     "deteccao facial",
@@ -233,6 +243,8 @@ def classificar_tela_microsoft(
         return "tipo_conta"
     if any(sinal in visivel for sinal in _ESCOLHER_CONTA):
         return "escolher_conta"
+    if any(sinal in visivel for sinal in _ESCOLHER_METODO):
+        return "escolher_metodo"
     if "/bridge/fido" in url_l or any(sinal in visivel for sinal in _FIDO):
         return "fido"
     if any(sinal in visivel for sinal in _MFA):
