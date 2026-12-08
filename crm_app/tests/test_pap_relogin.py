@@ -5,7 +5,7 @@ from unittest.mock import Mock
 
 from django.test import SimpleTestCase
 
-from crm_app.services_pap_nio import PAPNioAutomation
+from crm_app.services_pap_nio import PAP_NOVO_PEDIDO_URL, PAPNioAutomation
 
 
 class FakePage:
@@ -131,3 +131,119 @@ class PAPReloginTests(SimpleTestCase):
         pap._clicar_sair.assert_called_once()
         pap._invalidar_storage_state.assert_called_once()
         self.assertEqual(contexto.storage_paths, [])
+
+
+class PrepararNovoPedidoMfaTests(SimpleTestCase):
+    """Recuperação MFA no Novo Pedido (bot) alinhada à Esteira."""
+
+    def _automacao_base(self) -> PAPNioAutomation:
+        pap = PAPNioAutomation("TT828421", "senha")
+        pap.page = FakePage()  # type: ignore[assignment]
+        pap.optimize_for_credit = True
+        pap.capture_screenshots = False
+        pap._capture_screenshot_falha_etapa1 = Mock()  # type: ignore[method-assign]
+        pap._dispensar_modais_novo_pedido = Mock()  # type: ignore[method-assign]
+        pap._pagina_senha_expirada = Mock(return_value=False)  # type: ignore[method-assign]
+        return pap
+
+    def test_recuperar_idp_chama_relogin_e_reespera_matricula(self) -> None:
+        pap = self._automacao_base()
+        pap._esta_no_idp_vtal = Mock(return_value=True)  # type: ignore[method-assign]
+        pap._sessao_expirada_detectada = Mock(return_value=False)  # type: ignore[method-assign]
+        pap._relogin_pap = Mock(return_value=(True, "ok"))  # type: ignore[method-assign]
+        pap._esperar_campo_matricula_vendedor = Mock(return_value=True)  # type: ignore[method-assign]
+
+        visivel, erro, restantes = pap._recuperar_se_idp_em_novo_pedido(
+            relogins_restantes=2,
+            timeout_ms=9000,
+            modo_rapido=True,
+        )
+
+        self.assertTrue(visivel)
+        self.assertIsNone(erro)
+        self.assertEqual(restantes, 1)
+        pap._relogin_pap.assert_called_once_with(PAP_NOVO_PEDIDO_URL)
+        pap._esperar_campo_matricula_vendedor.assert_called_once_with(9000, True)
+        pap._dispensar_modais_novo_pedido.assert_called_once()
+
+    def test_preparar_reentra_relogin_apos_menu_ainda_no_microsoft(self) -> None:
+        pap = self._automacao_base()
+        pap._ja_na_tela_novo_pedido_etapa1 = Mock(return_value=False)  # type: ignore[method-assign]
+        pap.garantir_sessao_ativa = Mock(return_value=(True, "ok"))  # type: ignore[method-assign]
+        pap._ler_url_atual = Mock(  # type: ignore[method-assign]
+            return_value="https://pap.niointernet.com.br/administrativo/novo-pedido"
+        )
+        pap._aguardar_pagina_estavel = Mock()  # type: ignore[method-assign]
+        pap._formulario_login_visivel = Mock(return_value=False)  # type: ignore[method-assign]
+        pap._esta_no_idp_vtal = Mock(return_value=False)  # type: ignore[method-assign]
+        pap._pagina_parece_auditoria_pedidos = Mock(return_value=False)  # type: ignore[method-assign]
+        pap._redirecionar_se_rota_bloqueia_novo_pedido = Mock()  # type: ignore[method-assign]
+        pap._clicar_menu_novo_pedido = Mock(return_value=True)  # type: ignore[method-assign]
+        pap._query_matricula_vendedor_input = Mock(return_value=object())  # type: ignore[method-assign]
+        pap._instalar_listener_vendedores_api = Mock()  # type: ignore[method-assign]
+        pap.page.content = Mock(return_value="")  # type: ignore[method-assign]
+        pap.page.wait_for_load_state = Mock()  # type: ignore[method-assign]
+
+        # 1ª espera falha sem IdP; após menu ainda no Microsoft → 2º caminho usa helper.
+        pap._esperar_campo_matricula_vendedor = Mock(  # type: ignore[method-assign]
+            side_effect=[False, False, True]
+        )
+        pap._sessao_expirada_detectada = Mock(  # type: ignore[method-assign]
+            side_effect=[False, True]
+        )
+        pap._recuperar_se_idp_em_novo_pedido = Mock(  # type: ignore[method-assign]
+            side_effect=[
+                (False, None, 2),  # após 1ª espera: ainda não no IdP
+                (True, None, 1),  # após menu: IdP → relogin + matrícula ok
+            ]
+        )
+
+        ok, msg = pap._preparar_novo_pedido_etapa1()
+
+        self.assertTrue(ok)
+        self.assertEqual(msg, "")
+        self.assertEqual(pap._recuperar_se_idp_em_novo_pedido.call_count, 2)
+        pap._clicar_menu_novo_pedido.assert_called()
+        pap._instalar_listener_vendedores_api.assert_called_once()
+
+    def test_preparar_esgota_relogins_e_mantem_mensagem_microsoft(self) -> None:
+        pap = self._automacao_base()
+        pap.page.url = "https://login.microsoftonline.com/tenant/saml2"
+        pap._ja_na_tela_novo_pedido_etapa1 = Mock(return_value=False)  # type: ignore[method-assign]
+        pap.garantir_sessao_ativa = Mock(return_value=(True, "ok"))  # type: ignore[method-assign]
+        pap._ler_url_atual = Mock(  # type: ignore[method-assign]
+            return_value="https://pap.niointernet.com.br/administrativo/novo-pedido"
+        )
+        pap._aguardar_pagina_estavel = Mock()  # type: ignore[method-assign]
+        pap._formulario_login_visivel = Mock(return_value=False)  # type: ignore[method-assign]
+        pap._esta_no_idp_vtal = Mock(return_value=False)  # type: ignore[method-assign]
+        pap._pagina_parece_auditoria_pedidos = Mock(return_value=False)  # type: ignore[method-assign]
+        pap._redirecionar_se_rota_bloqueia_novo_pedido = Mock()  # type: ignore[method-assign]
+        pap._clicar_menu_novo_pedido = Mock(return_value=False)  # type: ignore[method-assign]
+        pap._esperar_campo_matricula_vendedor = Mock(return_value=False)  # type: ignore[method-assign]
+        pap.page.content = Mock(return_value="")  # type: ignore[method-assign]
+        pap.page.wait_for_load_state = Mock()  # type: ignore[method-assign]
+        pap._mensagem_falha_etapa1_sem_matricula = Mock(  # type: ignore[method-assign]
+            return_value=(
+                "Sessão do PAP caiu no login Microsoft ao abrir Novo Pedido "
+                "(login=TT828421). Se o celular pediu aprovação, aprove no Authenticator. "
+                "A senha não é reenviada."
+            )
+        )
+        # Orçamento esgotado: helper não consegue mais recuperar.
+        pap._recuperar_se_idp_em_novo_pedido = Mock(  # type: ignore[method-assign]
+            side_effect=[
+                (False, None, 1),
+                (False, None, 0),
+                (False, None, 0),
+                (False, None, 0),
+                (False, None, 0),
+            ]
+        )
+
+        ok, msg = pap._preparar_novo_pedido_etapa1()
+
+        self.assertFalse(ok)
+        self.assertIn("login Microsoft ao abrir Novo Pedido", msg)
+        self.assertGreaterEqual(pap._recuperar_se_idp_em_novo_pedido.call_count, 2)
+        pap._mensagem_falha_etapa1_sem_matricula.assert_called_once()

@@ -4498,9 +4498,52 @@ class PAPNioAutomation:
             or "auditoria de pedido" in pagina_lower
         )
 
+    def _recuperar_se_idp_em_novo_pedido(
+        self,
+        *,
+        relogins_restantes: int,
+        timeout_ms: int,
+        modo_rapido: bool,
+    ) -> Tuple[bool, Optional[str], int]:
+        """
+        Se a etapa 1 caiu no IdP/Microsoft e ainda há orçamento, faz relogin
+        (com espera de MFA) e reespera o campo matrícula.
+
+        Returns:
+            (matricula_visivel, erro_fatal_ou_None, relogins_restantes_atualizado)
+        """
+        if relogins_restantes <= 0:
+            return False, None, relogins_restantes
+        if not (self._esta_no_idp_vtal() or self._sessao_expirada_detectada()):
+            return False, None, relogins_restantes
+        if self._pagina_senha_expirada():
+            self._capture_screenshot_falha_etapa1(
+                "01_err_senha_expirada", wait_selector=None, wait_timeout_ms=0
+            )
+            return False, self._mensagem_senha_pap_expirada(), relogins_restantes
+
+        restantes = relogins_restantes - 1
+        logger.warning(
+            "[PAP] Novo pedido sem matrícula e URL no IdP — relogin "
+            "(orçamento restante após esta tentativa: %s)",
+            restantes,
+        )
+        ok_login, msg_login = self._relogin_pap(PAP_NOVO_PEDIDO_URL)
+        if not ok_login:
+            self._capture_screenshot_falha_etapa1(
+                "01_err_relogin_etapa1", wait_selector=None, wait_timeout_ms=0
+            )
+            return False, msg_login, restantes
+
+        self._dispensar_modais_novo_pedido()
+        matricula_visivel = self._esperar_campo_matricula_vendedor(timeout_ms, modo_rapido)
+        return matricula_visivel, None, restantes
+
     def _preparar_novo_pedido_etapa1(self) -> Tuple[bool, str]:
         """Navega até o formulário da etapa 1 com o campo de vendedor visível."""
         modo_rapido_credito = self.optimize_for_credit
+        # Alinha ao padrão da Esteira: reentrar em MFA/IdP nos retries, com teto.
+        relogins_restantes = 2
 
         if self._ja_na_tela_novo_pedido_etapa1():
             logger.info("[PAP] Já na tela novo-pedido (etapa 1); pulando navegação duplicada.")
@@ -4593,25 +4636,14 @@ class PAPNioAutomation:
         t_first = 12000 if modo_rapido_credito else 16000
         matricula_visivel = self._esperar_campo_matricula_vendedor(t_first, modo_rapido_credito)
 
-        # Sessão "fantasma": URL chegou em novo-pedido e depois caiu no IdP V.tal.
-        if not matricula_visivel and (
-            self._esta_no_idp_vtal() or self._sessao_expirada_detectada()
-        ):
-            if self._pagina_senha_expirada():
-                self._capture_screenshot_falha_etapa1("01_err_senha_expirada", wait_selector=None, wait_timeout_ms=0)
-                return False, self._mensagem_senha_pap_expirada()
-            logger.warning(
-                "[PAP] Novo pedido sem matrícula e URL no IdP — tentando relogin limpo uma vez"
+        if not matricula_visivel:
+            matricula_visivel, erro_idp, relogins_restantes = self._recuperar_se_idp_em_novo_pedido(
+                relogins_restantes=relogins_restantes,
+                timeout_ms=12000 if modo_rapido_credito else 16000,
+                modo_rapido=modo_rapido_credito,
             )
-            ok_login, msg_login = self._relogin_pap(PAP_NOVO_PEDIDO_URL)
-            if not ok_login:
-                self._capture_screenshot_falha_etapa1("01_err_relogin_etapa1", wait_selector=None, wait_timeout_ms=0)
-                return False, msg_login
-            self._dispensar_modais_novo_pedido()
-            matricula_visivel = self._esperar_campo_matricula_vendedor(
-                12000 if modo_rapido_credito else 16000,
-                modo_rapido_credito,
-            )
+            if erro_idp:
+                return False, erro_idp
 
         if not matricula_visivel:
             logger.warning("[PAP] Campo matrícula não encontrado após goto. Tentando menu 'Novo Pedido' e nova espera...")
@@ -4623,6 +4655,14 @@ class PAPNioAutomation:
                     9000 if modo_rapido_credito else 14000,
                     modo_rapido_credito,
                 )
+            if not matricula_visivel:
+                matricula_visivel, erro_idp, relogins_restantes = self._recuperar_se_idp_em_novo_pedido(
+                    relogins_restantes=relogins_restantes,
+                    timeout_ms=9000 if modo_rapido_credito else 14000,
+                    modo_rapido=modo_rapido_credito,
+                )
+                if erro_idp:
+                    return False, erro_idp
 
         if not matricula_visivel:
             self._redirecionar_se_rota_bloqueia_novo_pedido()
@@ -4630,6 +4670,14 @@ class PAPNioAutomation:
                 8000 if modo_rapido_credito else 12000,
                 modo_rapido_credito,
             )
+            if not matricula_visivel:
+                matricula_visivel, erro_idp, relogins_restantes = self._recuperar_se_idp_em_novo_pedido(
+                    relogins_restantes=relogins_restantes,
+                    timeout_ms=8000 if modo_rapido_credito else 12000,
+                    modo_rapido=modo_rapido_credito,
+                )
+                if erro_idp:
+                    return False, erro_idp
 
         if not matricula_visivel:
             logger.warning("[PAP] Ainda sem campo matrícula; recarregando rota novo-pedido uma vez...")
@@ -4643,6 +4691,24 @@ class PAPNioAutomation:
                 )
             except Exception as e:
                 logger.warning(f"[PAP] Retry goto novo-pedido: {e}")
+            if not matricula_visivel:
+                matricula_visivel, erro_idp, relogins_restantes = self._recuperar_se_idp_em_novo_pedido(
+                    relogins_restantes=relogins_restantes,
+                    timeout_ms=10000 if modo_rapido_credito else 15000,
+                    modo_rapido=modo_rapido_credito,
+                )
+                if erro_idp:
+                    return False, erro_idp
+
+        if not matricula_visivel:
+            # Última chance alinhada à Esteira: se ainda no IdP e sobrou orçamento, MFA de novo.
+            matricula_visivel, erro_idp, relogins_restantes = self._recuperar_se_idp_em_novo_pedido(
+                relogins_restantes=relogins_restantes,
+                timeout_ms=12000 if modo_rapido_credito else 16000,
+                modo_rapido=modo_rapido_credito,
+            )
+            if erro_idp:
+                return False, erro_idp
 
         if not matricula_visivel:
             try:
