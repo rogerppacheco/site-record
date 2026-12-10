@@ -29,17 +29,22 @@ from crm_app.services.whatsapp.preflight import checar_config_outbound
 
 logger = logging.getLogger(__name__)
 
+# Após N timeouts seguidos, Playwright pode estar zumbi — aí sim reinicia o processo.
+_TIMEOUTS_SEGUIDOS_PARA_RESTART = 3
+
 
 def _timeout_job_segundos(tipo: str) -> int:
+    # Cobre 1 MFA (~180s) + trabalho do fluxo sem derrubar o worker.
     defaults = {
-        "status_online": 240,
-        "consulta_pedido": 240,
-        "analise_credito": 360,
+        "status_online": 420,
+        "consulta_pedido": 420,
+        "analise_credito": 480,
+        "link_pagamento": 420,
     }
     base = int(getattr(settings, "PAP_JOB_TIMEOUT_SECONDS", 0) or 0)
     if base > 0:
         return base
-    return defaults.get(tipo, 300)
+    return defaults.get(tipo, 420)
 
 
 class Command(BaseCommand):
@@ -49,6 +54,7 @@ class Command(BaseCommand):
         intervalo = float(getattr(settings, "PAP_WORKER_POLL_SECONDS", 2.0))
         self._running = True
         ciclos_sem_job = 0
+        timeouts_seguidos = 0
 
         def _shutdown(signum=None, frame=None):
             self.stdout.write(self.style.WARNING(f"[PAP_WORKER] Sinal {signum} — encerrando..."))
@@ -110,12 +116,24 @@ class Command(BaseCommand):
                 )
                 travou = self._processar_com_timeout(job, timeout_seg)
                 if travou:
-                    # Playwright pode ter deixado o processo inconsistente — Railway reinicia.
+                    timeouts_seguidos += 1
                     self.stdout.write(self.style.ERROR(
-                        f"[PAP_WORKER] Job {job.id} excedeu {timeout_seg}s — "
-                        "encerrando worker para limpar Playwright."
+                        f"[PAP_WORKER] Job {job.id} excedeu {timeout_seg}s "
+                        f"(timeouts seguidos={timeouts_seguidos})."
                     ))
-                    raise SystemExit(1)
+                    force_close_db_connections()
+                    if timeouts_seguidos >= _TIMEOUTS_SEGUIDOS_PARA_RESTART:
+                        # Playwright provavelmente zumbi — Railway reinicia o serviço.
+                        self.stdout.write(self.style.ERROR(
+                            f"[PAP_WORKER] {timeouts_seguidos} timeouts seguidos — "
+                            "encerrando worker para limpar Playwright."
+                        ))
+                        raise SystemExit(1)
+                    # Segue o loop: um MFA sem aprovação não pode esgotar ON_FAILURE.
+                    time.sleep(max(2.0, intervalo))
+                    continue
+
+                timeouts_seguidos = 0
             except SystemExit:
                 raise
             except Exception as exc:

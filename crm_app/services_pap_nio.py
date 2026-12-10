@@ -2248,6 +2248,21 @@ class PAPNioAutomation:
             "Use um BO com login senha sem FAST PASS ou aprove no app e tente de novo."
         )
 
+    @staticmethod
+    def _falha_relogin_por_mfa(msg: str) -> bool:
+        """True quando o login suave já gastou a espera do Authenticator."""
+        low = (msg or "").lower()
+        return any(
+            trecho in low
+            for trecho in (
+                "authenticator",
+                "não chegou a tempo",
+                "nao chegou a tempo",
+                "aprovação e ela não",
+                "aprovacao e ela nao",
+            )
+        )
+
     def _aplicar_target_apos_relogin(self, target_url: Optional[str]) -> Tuple[bool, str]:
         """Navega para a rota protegida após login e valida que não voltou ao IdP."""
         if not target_url:
@@ -2270,7 +2285,8 @@ class PAPNioAutomation:
 
         1) Tenta login no contexto atual (mantém cookies Microsoft) — evita 2º MFA
            no mesmo fluxo (STATUS/crédito pedindo dois números seguidos).
-        2) Se falhar, recria o contexto preservando só o dispositivo Microsoft.
+        2) Se falhar por outro motivo, recria o contexto preservando o dispositivo Microsoft.
+           Timeout de Authenticator no suave NÃO dispara outro MFA no hard wipe.
         """
         logger.warning("[PAP] Relogin automático (url atual=%s)", (self.page.url or "")[:120] if self.page else "-")
         self._fechar_modal_sessao_expirada()
@@ -2301,6 +2317,15 @@ class PAPNioAutomation:
                         self.matricula_pap,
                     )
                     return self._aplicar_target_apos_relogin(target_url)
+                if self._falha_relogin_por_mfa(msg_soft or ""):
+                    self.logado = False
+                    logger.warning(
+                        "[PAP] Relogin suave esgotou MFA de %s — sem 2º Authenticator.",
+                        self.matricula_pap,
+                    )
+                    return False, msg_soft or (
+                        "O Microsoft Authenticator pediu aprovação e ela não chegou a tempo."
+                    )
                 logger.info(
                     "[PAP] Relogin suave insuficiente (%s) — tentando contexto limpo.",
                     (msg_soft or "")[:120],

@@ -124,6 +124,36 @@ class PAPReloginTests(SimpleTestCase):
         self.assertEqual(len(browser.new_context_calls), 0)
         self.assertIs(pap.context, contexto)
 
+    def test_relogin_suave_mfa_timeout_nao_dispara_segundo_mfa(self) -> None:
+        """Timeout do Authenticator no suave não abre contexto limpo com outro MFA."""
+        pap = PAPNioAutomation("TT828421", "senha")
+        contexto = FakeContext()
+        browser = FakeBrowser()
+        pap.browser = browser  # type: ignore[assignment]
+        pap.context = contexto  # type: ignore[assignment]
+        pap.page = contexto.page  # type: ignore[assignment]
+        pap._fechar_modal_sessao_expirada = Mock()  # type: ignore[method-assign]
+        pap._esta_no_idp_vtal = Mock(return_value=True)  # type: ignore[method-assign]
+        pap._sessao_expirada_detectada = Mock(return_value=False)  # type: ignore[method-assign]
+        pap._formulario_login_visivel = Mock(return_value=False)  # type: ignore[method-assign]
+        pap._fazer_login = Mock(  # type: ignore[method-assign]
+            return_value=(
+                False,
+                "O Microsoft Authenticator pediu aprovação e ela não chegou a tempo. "
+                "O número do Authenticator foi enviado neste WhatsApp.",
+            )
+        )
+        pap._sessao_pap_autenticada = Mock(return_value=False)  # type: ignore[method-assign]
+        pap._recriar_contexto_sem_storage = Mock()  # type: ignore[method-assign]
+
+        ok, msg = pap._relogin_pap(PAP_NOVO_PEDIDO_URL)
+
+        self.assertFalse(ok)
+        self.assertIn("Authenticator", msg)
+        pap._fazer_login.assert_called_once()
+        pap._recriar_contexto_sem_storage.assert_not_called()
+        self.assertEqual(len(browser.new_context_calls), 0)
+
     def test_relogin_recarrega_cookies_microsoft_preservados(self) -> None:
         """Evita 2º Authenticator no mesmo fluxo: novo contexto traz o dispositivo MS."""
         with tempfile.TemporaryDirectory() as tmp:
