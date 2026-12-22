@@ -77,7 +77,9 @@ def django_database_options(*, pooled: bool) -> dict[str, Any]:
     """OPTIONS do Django para Postgres com ou sem PgBouncer.
 
     Se POSTGRES_SCHEMA estiver definido, força search_path exclusivo nesse
-    schema. Sem a variável, usa o search_path padrão do banco (public).
+    schema — exceto quando schema == 'public' (default nativo do banco),
+    evitando enviar `-c search_path=public` que o PgBouncer rejeita sem
+    `ignore_startup_parameters=search_path`.
     """
     _ = pooled
     opts: dict[str, Any] = {"connect_timeout": 10}
@@ -87,5 +89,6 @@ def django_database_options(*, pooled: bool) -> dict[str, Any]:
             raise ValueError(
                 f"POSTGRES_SCHEMA inválido: {schema!r}. Use apenas letras, números e underscore."
             )
-        opts["options"] = f"-c search_path={schema}"
+        if schema.lower() != "public":
+            opts["options"] = f"-c search_path={schema}"
     return opts

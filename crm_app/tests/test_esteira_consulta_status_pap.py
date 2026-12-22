@@ -281,3 +281,93 @@ class ConsultaStatusPapExecucaoTests(TestCase):
         self.assertGreaterEqual(encerradas, 1)
         self.assertEqual(execucao.status, SyncStatusEsteiraExecucao.STATUS_ERRO)
         self.assertIsNone(execucao_em_andamento())
+
+    def test_cancelamento_cooperativo_nao_fecha_sessao_cross_thread_e_preserva_interrompido(self) -> None:
+        from crm_app.esteira_consulta_status_pap_service import (
+            _sessoes_ativas,
+            cancelar_consulta_aba,
+            executar_job_consulta_aba,
+        )
+
+        usuario = Usuario.objects.create_user(username='cancel_coop', password='teste')
+        cliente = Cliente.objects.create(nome_razao_social='Cli Coop', cpf_cnpj='52998224725')
+        nio = Operadora.objects.create(nome='NIO_COOP', usa_pap_nio=True)
+        plano = Plano.objects.create(nome='NIO 600', valor=100, operadora=nio)
+        st = StatusCRM.objects.create(nome='AGENDADO_COOP', tipo='Esteira', estado='ABERTO')
+        v1 = Venda.objects.create(vendedor=usuario, cliente=cliente, plano=plano, status_esteira=st, ordem_servico='OS-C1')
+        v2 = Venda.objects.create(vendedor=usuario, cliente=cliente, plano=plano, status_esteira=st, ordem_servico='OS-C2')
+
+        execucao = SyncStatusEsteiraExecucao.objects.create(
+            modo=SyncStatusEsteiraExecucao.MODO_CONSULTA_ABA,
+            status=SyncStatusEsteiraExecucao.STATUS_PENDENTE,
+            iniciado_por=usuario,
+            total_pedidos=2,
+            relatorio_json={'filtros': {'aba': 'TODOS'}, 'detalhes': []},
+        )
+
+        fechar_threads: list[int] = []
+        dona_tid = threading.get_ident()
+        http_cancel_res: dict[str, object] = {}
+
+        class FakeSessao:
+            def __init__(self, _u):
+                self.matricula = 'MAT-TEST'
+
+            def fechar(self):
+                fechar_threads.append(threading.get_ident())
+
+        def fake_processar(venda, *, sessao):
+            # Simula requisicao HTTP de cancelamento chegando em OUTRA thread
+            # enquanto a thread dona (main) esta no meio do Playwright.
+            def _http_cancel():
+                http_cancel_res['tid'] = threading.get_ident()
+                ok, err = cancelar_consulta_aba(execucao.id, usuario=usuario)
+                http_cancel_res['ok'] = ok
+                http_cancel_res['err'] = err
+                http_cancel_res['fechar_chamado_no_cancel'] = list(fechar_threads)
+
+            t_cancel = threading.Thread(target=_http_cancel, daemon=True)
+            t_cancel.start()
+            t_cancel.join(timeout=5)
+            self.assertFalse(t_cancel.is_alive())
+            # Marca no banco (na thread dona, evitando lock SQLite :memory:)
+            SyncStatusEsteiraExecucao.objects.filter(pk=execucao.id).update(
+                status=SyncStatusEsteiraExecucao.STATUS_INTERROMPIDO,
+                mensagem_erro='Cancelado por operador.',
+            )
+            return {'venda_id': venda.id, 'os': venda.ordem_servico, 'alterou': False}
+
+        with (
+            mock.patch('crm_app.esteira_consulta_status_pap_service._run_django_sync', side_effect=lambda fn, **kw: fn()),
+            mock.patch('crm_app.esteira_consulta_status_pap_service._validar_credenciais_pap', return_value=(True, '')),
+            mock.patch('crm_app.esteira_consulta_status_pap_service._SessaoPapUsuarioHolder', FakeSessao),
+            mock.patch('crm_app.esteira_consulta_status_pap_service.ids_fila_consulta_aba', return_value=[v1.id, v2.id]),
+            mock.patch('crm_app.esteira_consulta_status_pap_service._recarregar_venda_elegivel', side_effect=lambda vid, _f: Venda.objects.get(pk=vid)),
+            mock.patch('crm_app.esteira_consulta_status_pap_service._processar_um_pedido', side_effect=fake_processar) as mock_proc,
+            mock.patch('crm_app.esteira_consulta_status_pap_service._enviar_relatorio_operador'),
+            mock.patch('crm_app.esteira_sync_status_pap_service.encerrar_execucoes_orfas', return_value=0),
+            mock.patch('crm_app.esteira_sync_status_pap_service.cancelar_execucao', return_value=(True, '')),
+        ):
+            executar_job_consulta_aba(execucao.id)
+
+        self.assertTrue(http_cancel_res.get('ok'))
+        self.assertNotEqual(http_cancel_res.get('tid'), dona_tid)
+        self.assertEqual(
+            http_cancel_res.get('fechar_chamado_no_cancel'),
+            [],
+            'cancelar_consulta_aba nao pode chamar sessao.fechar() cross-thread',
+        )
+        # Deve ter parado apos o 1o pedido sem iniciar o 2o.
+        self.assertEqual(mock_proc.call_count, 1)
+        # Somente a thread dona fechou a sessao no seu finally.
+        self.assertEqual(fechar_threads, [dona_tid])
+        self.assertNotIn(execucao.id, _sessoes_ativas)
+        execucao.refresh_from_db()
+        self.assertEqual(execucao.status, SyncStatusEsteiraExecucao.STATUS_INTERROMPIDO)
+
+    def test_pausa_interruptivel_sai_imediatamente_com_cancel_event(self) -> None:
+        from crm_app.esteira_consulta_status_pap_service import _pausa_interruptivel
+
+        ev = threading.Event()
+        ev.set()
+        self.assertFalse(_pausa_interruptivel(999999, cancel_event=ev))

@@ -614,12 +614,18 @@ def _enviar_relatorio_operador(execucao, detalhes: List[dict]) -> None:
                 time.sleep(0.8)
 
 
-def _pausa_interruptivel(execucao_id: int) -> bool:
+def _pausa_interruptivel(
+    execucao_id: int,
+    cancel_event: Optional[threading.Event] = None,
+) -> bool:
     """
     Pausa aleatória entre pedidos (~5–6/min).
     Retorna False se a execução foi cancelada durante a espera.
     """
     from crm_app.models import SyncStatusEsteiraExecucao
+
+    if cancel_event is not None and cancel_event.is_set():
+        return False
 
     lo = _intervalo_min()
     hi = max(lo + 1, _intervalo_max())
@@ -627,6 +633,8 @@ def _pausa_interruptivel(execucao_id: int) -> bool:
     logger.info('[CONSULTA ESTEIRA] Pausa %ss antes do próximo pedido.', seg)
     fim = time.time() + seg
     while time.time() < fim:
+        if cancel_event is not None and cancel_event.is_set():
+            return False
         status = _run_django_sync(
             lambda: SyncStatusEsteiraExecucao.objects.values_list('status', flat=True).get(
                 pk=execucao_id
@@ -635,7 +643,12 @@ def _pausa_interruptivel(execucao_id: int) -> bool:
         )
         if status != SyncStatusEsteiraExecucao.STATUS_EM_ANDAMENTO:
             return False
-        time.sleep(min(1.0, max(0.2, fim - time.time())))
+        espera = min(1.0, max(0.2, fim - time.time()))
+        if cancel_event is not None:
+            if cancel_event.wait(timeout=espera):
+                return False
+        else:
+            time.sleep(espera)
     return True
 
 
@@ -918,11 +931,23 @@ def _minutos_sem_progresso(execucao) -> Optional[float]:
     return (timezone.now() - ref).total_seconds() / 60.0
 
 
-# Sessão ativa por execução — cancelamento força logout imediato se possível
-_sessoes_ativas: Dict[int, _SessaoPapUsuarioHolder] = {}
+# Evento de cancelamento cooperativo por execução.
+# Playwright Sync API NÃO é thread-safe: fechar a sessão a partir de outra thread
+# derruba o greenlet/_dispatcher_fiber e deixa a thread dona em spin-loop de 100% CPU.
+# cancelar_consulta_aba() apenas sinaliza o Event; somente a thread dona fecha o browser.
+_sessoes_ativas: Dict[int, threading.Event] = {}
 _sessoes_lock = threading.Lock()
 # Evita duas execuções criadas por cliques simultâneos no mesmo processo.
 _criacao_lock = threading.Lock()
+
+
+def _obter_ou_criar_cancel_event(execucao_id: int) -> threading.Event:
+    with _sessoes_lock:
+        ev = _sessoes_ativas.get(execucao_id)
+        if ev is None:
+            ev = threading.Event()
+            _sessoes_ativas[execucao_id] = ev
+        return ev
 
 
 def executar_job_consulta_aba(execucao_id: int) -> None:
@@ -969,8 +994,13 @@ def executar_job_consulta_aba(execucao_id: int) -> None:
     total_fila = len(fila)
     detalhes: List[dict] = []
     sessao = _SessaoPapUsuarioHolder(usuario)
-    with _sessoes_lock:
-        _sessoes_ativas[execucao_id] = sessao
+    cancel_event = _obter_ou_criar_cancel_event(execucao_id)
+
+    if cancel_event.is_set():
+        logger.info('[CONSULTA ESTEIRA] Execução #%s cancelada antes de iniciar.', execucao_id)
+        with _sessoes_lock:
+            _sessoes_ativas.pop(execucao_id, None)
+        return
 
     _atualizar_execucao(
         execucao,
@@ -992,6 +1022,11 @@ def executar_job_consulta_aba(execucao_id: int) -> None:
 
     try:
         while fila:
+            if cancel_event.is_set():
+                logger.info('[CONSULTA ESTEIRA] Execução #%s interrompida via cancel_event.', execucao_id)
+                execucao.status = SyncStatusEsteiraExecucao.STATUS_INTERROMPIDO
+                break
+
             status_atual = _status_execucao(execucao_id)
             if status_atual != SyncStatusEsteiraExecucao.STATUS_EM_ANDAMENTO:
                 logger.info('[CONSULTA ESTEIRA] Execução #%s interrompida.', execucao_id)
@@ -1030,10 +1065,22 @@ def executar_job_consulta_aba(execucao_id: int) -> None:
                 continue
 
             if len(_cpf_cnpj_venda(venda)) in (11, 14):
-                if pausar_antes_do_proximo and not _pausa_interruptivel(execucao_id):
-                    execucao.status = _status_execucao(execucao_id)
+                if pausar_antes_do_proximo and not _pausa_interruptivel(
+                    execucao_id,
+                    cancel_event=cancel_event,
+                ):
+                    execucao.status = (
+                        SyncStatusEsteiraExecucao.STATUS_INTERROMPIDO
+                        if cancel_event.is_set()
+                        else _status_execucao(execucao_id)
+                    )
                     break
                 pausar_antes_do_proximo = True
+
+            if cancel_event.is_set():
+                logger.info('[CONSULTA ESTEIRA] Execução #%s interrompida antes do pedido #%s.', execucao_id, venda.id)
+                execucao.status = SyncStatusEsteiraExecucao.STATUS_INTERROMPIDO
+                break
 
             os_atual = (venda.ordem_servico or '').strip()
             _atualizar_execucao(
@@ -1131,13 +1178,21 @@ def executar_job_consulta_aba(execucao_id: int) -> None:
                     matricula=sessao.matricula,
                 ),
             )
+
+            if cancel_event.is_set():
+                logger.info('[CONSULTA ESTEIRA] Execução #%s interrompida após pedido #%s.', execucao_id, venda.id)
+                execucao.status = SyncStatusEsteiraExecucao.STATUS_INTERROMPIDO
+                break
     finally:
+        # Somente a thread dona da sessão Playwright fecha o browser/driver.
         sessao.fechar()
         with _sessoes_lock:
             _sessoes_ativas.pop(execucao_id, None)
 
     status_atual = _status_execucao(execucao_id)
-    if status_atual == SyncStatusEsteiraExecucao.STATUS_EM_ANDAMENTO:
+    if cancel_event.is_set() or status_atual == SyncStatusEsteiraExecucao.STATUS_INTERROMPIDO:
+        status_final = SyncStatusEsteiraExecucao.STATUS_INTERROMPIDO
+    elif status_atual == SyncStatusEsteiraExecucao.STATUS_EM_ANDAMENTO:
         status_final = SyncStatusEsteiraExecucao.STATUS_CONCLUIDO
     else:
         status_final = status_atual
@@ -1177,18 +1232,15 @@ def executar_job_consulta_aba(execucao_id: int) -> None:
 
 
 def cancelar_consulta_aba(execucao_id: int, *, usuario=None) -> Tuple[bool, str]:
-    """Cancela a consulta e desloga a sessão PAP imediatamente."""
+    """Sinaliza cancelamento cooperativo da consulta (sem fechar Playwright cross-thread)."""
     from crm_app.esteira_sync_status_pap_service import cancelar_execucao, encerrar_execucoes_orfas
 
     encerrar_execucoes_orfas()
     ok, err = cancelar_execucao(execucao_id, usuario=usuario)
     with _sessoes_lock:
-        sessao = _sessoes_ativas.pop(execucao_id, None)
-    if sessao is not None:
-        try:
-            sessao.fechar()
-        except Exception:
-            pass
+        cancel_event = _sessoes_ativas.get(execucao_id)
+        if cancel_event is not None:
+            cancel_event.set()
     return ok, err
 
 
@@ -1229,6 +1281,7 @@ def criar_e_iniciar_consulta_aba(*, usuario, filtros: Dict[str, Any]) -> Tuple[O
             total_pedidos=total,
             relatorio_json={'filtros': filtros, 'detalhes': []},
         )
+        _obter_ou_criar_cancel_event(execucao.id)
 
     def _runner():
         import django.db
@@ -1239,21 +1292,21 @@ def criar_e_iniciar_consulta_aba(*, usuario, filtros: Dict[str, Any]) -> Tuple[O
         except Exception as e:
             logger.exception('[CONSULTA ESTEIRA] Erro fatal execução #%s: %s', execucao.id, e)
             try:
-                SyncStatusEsteiraExecucao.objects.filter(pk=execucao.id).update(
+                # Preserva STATUS_INTERROMPIDO se a execução foi cancelada pelo operador.
+                SyncStatusEsteiraExecucao.objects.filter(
+                    pk=execucao.id,
+                ).exclude(
+                    status=SyncStatusEsteiraExecucao.STATUS_INTERROMPIDO,
+                ).update(
                     status=SyncStatusEsteiraExecucao.STATUS_ERRO,
                     mensagem_erro=str(e)[:2000],
                     finalizado_em=timezone.now(),
                 )
             except Exception:
                 pass
-            with _sessoes_lock:
-                sessao = _sessoes_ativas.pop(execucao.id, None)
-            if sessao is not None:
-                try:
-                    sessao.fechar()
-                except Exception:
-                    pass
         finally:
+            with _sessoes_lock:
+                _sessoes_ativas.pop(execucao.id, None)
             django.db.close_old_connections()
 
     t = threading.Thread(target=_runner, name=f'consulta-esteira-{execucao.id}', daemon=True)

@@ -9,6 +9,7 @@ from gestao_equipes.database import (
     build_django_pooled_url,
     build_prisma_pooled_url,
     build_prisma_urls,
+    django_database_options,
     is_pgbouncer_enabled,
 )
 
@@ -73,3 +74,48 @@ def test_build_prisma_urls() -> None:
     assert "pgbouncer=true" in urls["DATABASE_URL"]
     assert "schema=sysr" in urls["DATABASE_DIRECT_URL"]
     assert "pgbouncer" not in urls["DATABASE_DIRECT_URL"]
+
+
+def test_django_database_options_omits_public_search_path() -> None:
+    with mock.patch.dict(os.environ, {"POSTGRES_SCHEMA": "public"}, clear=True):
+        opts_pooled = django_database_options(pooled=True)
+        opts_direct = django_database_options(pooled=False)
+    assert "options" not in opts_pooled
+    assert "options" not in opts_direct
+    assert opts_pooled["connect_timeout"] == 10
+
+
+def test_django_database_options_keeps_non_public_schema_and_validates() -> None:
+    with mock.patch.dict(os.environ, {"POSTGRES_SCHEMA": "sysr_app"}, clear=True):
+        opts = django_database_options(pooled=True)
+    assert opts["options"] == "-c search_path=sysr_app"
+
+    with mock.patch.dict(os.environ, {"POSTGRES_SCHEMA": "public; DROP TABLE x"}, clear=True):
+        try:
+            django_database_options(pooled=True)
+            raise AssertionError("Esperava ValueError para POSTGRES_SCHEMA invalido")
+        except ValueError:
+            pass
+
+
+def test_settings_sets_disable_server_side_cursors_inside_databases_default() -> None:
+    import importlib
+    import gestao_equipes.settings as settings_mod
+
+    env = {
+        "DATABASE_URL": "postgresql://u:p@pgbouncer.railway.internal:6432/railway",
+        "DATABASE_UNPOOLED_URL": "postgresql://u:p@postgres.railway.internal:5432/railway",
+        "DB_CONN_MAX_AGE": "60",
+        "POSTGRES_SCHEMA": "public",
+    }
+    try:
+        with mock.patch.dict(os.environ, env, clear=False):
+            os.environ.pop("PGBOUNCER_ENABLED", None)
+            reloaded = importlib.reload(settings_mod)
+            default_db = reloaded.DATABASES["default"]
+            assert default_db["DISABLE_SERVER_SIDE_CURSORS"] is True
+            assert default_db["CONN_MAX_AGE"] == 0
+            assert "options" not in default_db["OPTIONS"]
+            assert "unpooled" in reloaded.DATABASES
+    finally:
+        importlib.reload(settings_mod)

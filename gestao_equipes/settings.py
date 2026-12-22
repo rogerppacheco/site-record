@@ -137,7 +137,7 @@ if database_url:
 
     # Modo transaction do PgBouncer não suporta server-side cursors nem locks de sessão.
     if _pgbouncer_active:
-        DISABLE_SERVER_SIDE_CURSORS = True
+        DATABASES['default']['DISABLE_SERVER_SIDE_CURSORS'] = True
 
     # Conexão direta ao Postgres para advisory locks (somente com PgBouncer no runtime).
     if _pgbouncer_active and database_unpooled_url:
