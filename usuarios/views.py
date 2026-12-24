@@ -31,6 +31,7 @@ from .serializers import (
     TrocaSenhaSerializer,
     ResetSenhaSolicitacaoSerializer
 )
+from django.utils import timezone
 
 logger = logging.getLogger(__name__)
 
@@ -319,7 +320,7 @@ class GestaoAcessosUsuarioViewSet(viewsets.ModelViewSet):
         if is_active_param is not None:
             status_label = "ativos" if is_active_param.lower() in ('true', '1') else "inativos"
 
-        filename = f"usuarios_{status_label}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
+        filename = f"usuarios_{status_label}_{timezone.localtime().strftime('%Y%m%d_%H%M%S')}.xlsx"
         response = HttpResponse(
             content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
         )
@@ -811,7 +812,7 @@ class UsuarioViewSet(viewsets.ModelViewSet):
         if is_active_param is not None:
             status_label = "ativos" if is_active_param.lower() in ('true', '1') else "inativos"
 
-        filename = f"usuarios_governanca_{status_label}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
+        filename = f"usuarios_governanca_{status_label}_{timezone.localtime().strftime('%Y%m%d_%H%M%S')}.xlsx"
         response = HttpResponse(
             content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
         )

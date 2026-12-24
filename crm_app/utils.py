@@ -1131,7 +1131,7 @@ def montar_mensagem_whatsapp_esteira_vendedor(venda, *, prefixo_atualizacao=Fals
         data_inst = (
             venda.data_instalacao.strftime("%d/%m/%Y")
             if venda.data_instalacao
-            else date.today().strftime("%d/%m/%Y")
+            else timezone.localdate().strftime("%d/%m/%Y")
         )
         titulo = f"{prefixo}VENDA INSTALADA*" if prefixo else "✅ *VENDA INSTALADA*"
         return (

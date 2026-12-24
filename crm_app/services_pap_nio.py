@@ -30,6 +30,7 @@ from crm_app.pap_mfa_aviso import (
     publicar_tela_login,
 )
 from crm_app import pap_session_store
+from django.utils import timezone
 
 logger = logging.getLogger(__name__)
 
@@ -477,7 +478,7 @@ class PAPNioAutomation:
             os.makedirs(downloads_dir, exist_ok=True)
             safe_run = str(self.run_id).replace(os.sep, '_').replace('..', '_')[:50]
             safe_step = re.sub(r'[^\w\-]', '_', step_name)[:40]
-            ts = datetime.now().strftime('%Y%m%d_%H%M%S')
+            ts = timezone.localtime().strftime('%Y%m%d_%H%M%S')
             filename = f"pap_venda_{safe_run}_{safe_step}_{ts}.png"
             filepath = os.path.join(downloads_dir, filename)
             self.page.screenshot(path=filepath, full_page=False)
@@ -3510,7 +3511,7 @@ class PAPNioAutomation:
             downloads_dir = os.path.join(base_dir, 'downloads')
             os.makedirs(downloads_dir, exist_ok=True)
             safe_run = str(self.run_id).replace(os.sep, '_').replace('..', '_')[:50]
-            ts = datetime.now().strftime('%Y%m%d_%H%M%S')
+            ts = timezone.localtime().strftime('%Y%m%d_%H%M%S')
             filename = f"consulta_os_{safe_run}_{ts}.png"
             filepath = os.path.join(downloads_dir, filename)
             self.page.wait_for_timeout(100 if self.optimize_for_credit else 300)
@@ -3619,7 +3620,7 @@ class PAPNioAutomation:
 
         # Período: últimos 30 dias ou desde a criação do pedido (o que for mais antigo);
         # pedido criado antes da janela não aparece na lista do PAP.
-        hoje = datetime.now().date()
+        hoje = timezone.localdate()
         data_ate = hoje
         data_de = hoje - timedelta(days=30)
         if data_inicio and data_inicio < data_de:
@@ -10469,7 +10470,7 @@ class PAPNioAutomation:
                         downloads_dir = os.path.join(base_dir, 'downloads')
                         os.makedirs(downloads_dir, exist_ok=True)
                         safe_run = str(self.run_id).replace(os.sep, '_').replace('..', '_')[:50]
-                        ts = datetime.now().strftime('%Y%m%d_%H%M%S')
+                        ts = timezone.localtime().strftime('%Y%m%d_%H%M%S')
                         trace_path = os.path.join(downloads_dir, f"pap_trace_{safe_run}_{ts}.zip")
                         self.context.tracing.stop(path=trace_path)
                         logger.info(f"[PAP] Trace salvo: {os.path.basename(trace_path)} (abrir em https://trace.playwright.dev)")
@@ -10557,8 +10558,8 @@ def criar_sessao_venda(telefone: str, usuario_id: int, dados: Dict) -> Dict:
             'etapa': 'inicio',
             'dados': dados,
             'automacao': None,
-            'criado_em': datetime.now(),
-            'atualizado_em': datetime.now(),
+            'criado_em': timezone.now(),
+            'atualizado_em': timezone.now(),
         }
         return _sessoes_venda[telefone]
 
@@ -10573,7 +10574,7 @@ def atualizar_sessao_venda(telefone: str, etapa: str = None, dados: Dict = None,
                 _sessoes_venda[telefone]['dados'].update(dados)
             if automacao is not None:
                 _sessoes_venda[telefone]['automacao'] = automacao
-            _sessoes_venda[telefone]['atualizado_em'] = datetime.now()
+            _sessoes_venda[telefone]['atualizado_em'] = timezone.now()
 
 
 def encerrar_sessao_venda(telefone: str):
@@ -10592,7 +10593,7 @@ def encerrar_sessao_venda(telefone: str):
 def limpar_sessoes_expiradas(timeout_minutos: int = 30):
     """Remove sessões que expiraram"""
     with _sessoes_lock:
-        agora = datetime.now()
+        agora = timezone.now()
         expiradas = []
         for telefone, sessao in _sessoes_venda.items():
             delta = (agora - sessao['atualizado_em']).total_seconds() / 60

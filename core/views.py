@@ -11,6 +11,7 @@ from rest_framework_simplejwt.authentication import JWTAuthentication
 
 from .models import RegraAutomacao
 from .serializers import RegraAutomacaoSerializer
+from django.utils import timezone
 
 # Autenticação para ignorar CSRF na API (Útil se usar Sessão com Ajax, mas o JWT é o principal aqui)
 class CsrfExemptSessionAuthentication(SessionAuthentication):
@@ -83,7 +84,7 @@ def calendario_fiscal_view(request, ano=None, mes=None):
     Exibe o calendário fiscal do mês (GET) ou processa atualização em lote (POST).
     Delega toda a lógica ao CalendarioFiscalService e apenas monta a resposta.
     """
-    hoje = date.today()
+    hoje = timezone.localdate()
     ano = ano or hoje.year
     mes = mes or hoje.month
 

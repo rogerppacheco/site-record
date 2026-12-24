@@ -14,6 +14,7 @@ from rest_framework.views import APIView
 from crm_app.historico_pap import MAX_DIAS_BUSCA, tipos_solicitados
 from crm_app.legado_pap_osab import validar_upload
 from crm_app.perfis_acesso import pode_acessar_recurso_funil
+from django.utils import timezone
 
 logger = logging.getLogger(__name__)
 
@@ -56,7 +57,7 @@ class FunilHistoricoPapConfigView(APIView):
         from crm_app.models import HistoricoPapBusca, HistoricoPapPedido
         from crm_app.pool_historico_pap import candidatos_historico_pap, resumo_pool
 
-        hoje = date.today()
+        hoje = timezone.localdate()
         busca = busca_em_andamento()
         ultima = HistoricoPapBusca.objects.select_related("login_pap").order_by("-iniciado_em").first()
         pool = resumo_pool()
@@ -123,7 +124,7 @@ class FunilHistoricoPapBuscarView(APIView):
     def post(self, request):
         if not pode_acessar_recurso_funil(request.user, ["Diretoria", "Admin"]):
             return Response({"detail": "Sem permissão."}, status=403)
-        hoje = date.today()
+        hoje = timezone.localdate()
         data = request.data if isinstance(request.data, dict) else {}
         data_inicio = _parse_date(data.get("data_inicio"), date(hoje.year, hoje.month, 1))
         data_fim = _parse_date(data.get("data_fim"), hoje)

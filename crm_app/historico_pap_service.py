@@ -1683,7 +1683,7 @@ def _diagnosticar_drawer_filtros(page) -> None:
         base = getattr(settings, "MEDIA_ROOT", "") or "/tmp"
         pasta = os.path.join(str(base), "historico_pap_debug")
         os.makedirs(pasta, exist_ok=True)
-        carimbo = datetime.now().strftime("%Y%m%d_%H%M%S")
+        carimbo = timezone.localtime().strftime("%Y%m%d_%H%M%S")
         png = os.path.join(pasta, f"drawer_{carimbo}.png")
         html = os.path.join(pasta, f"drawer_{carimbo}.html")
         page.screenshot(path=png, full_page=True)
@@ -1800,8 +1800,8 @@ def _preencher_datas_filtro_spa(page, data_inicio: date | None = None, data_fim:
     """Mexer nas datas pela UI (MUI primeiro; Ant fallback) para habilitar Filtrar."""
     if not page:
         return
-    ini = data_inicio or date.today()
-    fim = data_fim or date.today()
+    ini = data_inicio or timezone.localdate()
+    fim = data_fim or timezone.localdate()
 
     ok = _digitar_datas_drawer(page, ini, fim) and _aguardar_filtrar_habilitado(page, timeout_ms=2500)
     if not ok:

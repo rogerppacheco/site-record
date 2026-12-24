@@ -5,6 +5,7 @@ from datetime import date
 from crm_app.models import ContratoM10, FaturaM10
 from crm_app.services_nio import buscar_fatura_nio_por_cpf
 import logging
+from django.utils import timezone
 
 logger = logging.getLogger(__name__)
 
@@ -34,7 +35,7 @@ class Command(BaseCommand):
         safra_id = options.get('safra_id')
         dry_run = options.get('dry_run')
         
-        hoje = date.today()
+        hoje = timezone.localdate()
         
         self.stdout.write(self.style.SUCCESS(f'\n🔄 Iniciando busca automática de faturas - {hoje.strftime("%d/%m/%Y %H:%M")}'))
         

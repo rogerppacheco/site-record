@@ -42,6 +42,7 @@ import requests
 from django.conf import settings
 from django.core.cache import cache
 from django.db import close_old_connections
+from django.utils import timezone
 
 logger = logging.getLogger(__name__)
 
@@ -922,7 +923,7 @@ class VtopSmartRiserService:
             self.state.error = error
         if extras:
             self.state.extras.update(extras)
-        self.state.updated_at = datetime.now().isoformat(timespec="seconds")
+        self.state.updated_at = timezone.localtime().isoformat(timespec="seconds")
         self.state.session_valid = self._storage_exists() and status not in (
             VtopStatus.AWAITING_CREDENTIALS,
             VtopStatus.AWAITING_QR,
@@ -933,7 +934,7 @@ class VtopSmartRiserService:
         self._publicar_estado()
 
     def _publicar_estado(self) -> None:
-        self.state.updated_at = datetime.now().isoformat(timespec="seconds")
+        self.state.updated_at = timezone.localtime().isoformat(timespec="seconds")
         try:
             _db_op(cache.set, CACHE_KEY_ESTADO, self.state.to_dict(), CACHE_TTL_S)
         except Exception:
@@ -955,7 +956,9 @@ class VtopSmartRiserService:
             atualizado = datetime.fromisoformat(estado.get("updated_at") or "")
         except ValueError:
             return False
-        return (datetime.now() - atualizado).total_seconds() < ESTADO_ORFAO_APOS_S
+        if atualizado.tzinfo is None:
+            atualizado = timezone.make_aware(atualizado, timezone.get_current_timezone())
+        return (timezone.now() - atualizado).total_seconds() < ESTADO_ORFAO_APOS_S
 
     @staticmethod
     def _enviar_comando(comando: str) -> None:
@@ -1049,8 +1052,8 @@ class VtopSmartRiserService:
                 cdoi_id=cdoi_id,
                 status=VtopStatus.STARTING,
                 message="Iniciando navegador…",
-                started_at=datetime.now().isoformat(timespec="seconds"),
-                updated_at=datetime.now().isoformat(timespec="seconds"),
+                started_at=timezone.localtime().isoformat(timespec="seconds"),
+                updated_at=timezone.localtime().isoformat(timespec="seconds"),
                 extras={
                     "forcar_login": forcar_login,
                     "pausar_apos": pausar_apos,
@@ -2453,7 +2456,7 @@ class VtopSmartRiserService:
         assert self.page is not None
         base = os.path.join(
             tempfile.gettempdir(),
-            f"vtop_{prefixo}_{motivo}_{datetime.now().strftime('%Y%m%d_%H%M%S')}",
+            f"vtop_{prefixo}_{motivo}_{timezone.localtime().strftime('%Y%m%d_%H%M%S')}",
         )
         arquivos: List[str] = []
         try:

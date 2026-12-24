@@ -14,6 +14,7 @@ from typing import Optional, Tuple
 
 import requests
 from django.conf import settings
+from django.utils import timezone
 
 logger = logging.getLogger(__name__)
 
@@ -953,7 +954,7 @@ def _proximo_protocolo_inclusao(uploader, base_folder: str) -> str:
     """
     from datetime import datetime
 
-    stamp = datetime.now().strftime("%Y%m%d%H%M")
+    stamp = timezone.localtime().strftime("%Y%m%d%H%M")
     max_seq = 0
     try:
         # Chaves: {R2_FOLDER_ROOT}/{base_folder}/{protocolo}/arquivo

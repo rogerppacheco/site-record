@@ -38,7 +38,7 @@ class Command(BaseCommand):
         executar_retry = options.get('retry', True)  # Padrão: sempre fazer retry
         max_tentativas = options.get('max_tentativas', 3)
         
-        hoje = date.today()
+        hoje = timezone.localdate()
         inicio_geral = timezone.now()
         
         # Inicializar serviço

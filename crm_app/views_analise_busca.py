@@ -8,6 +8,7 @@ from django.db.models import Avg, Count, Sum, Q, F
 from django.db.models.functions import TruncDate
 from datetime import datetime, timedelta
 from crm_app.models import HistoricoBuscaFatura, FaturaM10
+from django.utils import timezone
 
 
 class AnaliseBuscasView(APIView):
@@ -20,7 +21,7 @@ class AnaliseBuscasView(APIView):
         tipo_busca = request.GET.get('tipo_busca', '')
         safra = request.GET.get('safra', '')
         
-        data_inicial = datetime.now() - timedelta(days=dias)
+        data_inicial = timezone.now() - timedelta(days=dias)
         
         # Query base
         query = HistoricoBuscaFatura.objects.filter(inicio_em__gte=data_inicial)
@@ -83,7 +84,7 @@ class AnaliseBuscasView(APIView):
         )
         
         # Análise de faturas atuais
-        hoje = datetime.now().date()
+        hoje = timezone.localdate()
         faturas_stats = {
             'total': FaturaM10.objects.count(),
             'com_dados': FaturaM10.objects.filter(
@@ -179,7 +180,7 @@ class MetricasTempoRealView(APIView):
         }
         
         if em_andamento:
-            duracao_atual = (datetime.now() - em_andamento.inicio_em).total_seconds()
+            duracao_atual = (timezone.now() - em_andamento.inicio_em).total_seconds()
             resultado['em_andamento'] = {
                 'id': em_andamento.id,
                 'tipo': em_andamento.tipo_busca,

@@ -1699,7 +1699,7 @@ class ConfigIsencaoBoletoVolumeView(APIView):
         config.atualizado_por = request.user
         config.save()
 
-        hoje = date.today()
+        hoje = timezone.localdate()
         invalidar_folha_mes(hoje.year, hoje.month)
         mes_ant = 12 if hoje.month == 1 else hoje.month - 1
         ano_ant = hoje.year - 1 if hoje.month == 1 else hoje.year
@@ -3583,7 +3583,7 @@ class VendaViewSet(viewsets.ModelViewSet):
                             )
 
                         elif 'INSTALADA' in novo_status_nome:
-                            data_inst = venda_atualizada.data_instalacao.strftime('%d/%m/%Y') if venda_atualizada.data_instalacao else date.today().strftime('%d/%m/%Y')
+                            data_inst = venda_atualizada.data_instalacao.strftime('%d/%m/%Y') if venda_atualizada.data_instalacao else timezone.localdate().strftime('%d/%m/%Y')
                             titulo = f"{prefixo}VENDA INSTALADA*" if prefixo else "✅ *VENDA INSTALADA*"
                             msg = (
                                 f"{titulo}\n\n"
@@ -3922,7 +3922,7 @@ class VendaViewSet(viewsets.ModelViewSet):
         output.seek(0)
 
         sufixo = 'Completa' if base_completa else 'Filtrada'
-        filename = f"Base_Vendas_{sufixo}_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx"
+        filename = f"Base_Vendas_{sufixo}_{timezone.localtime().strftime('%Y%m%d_%H%M')}.xlsx"
         response = HttpResponse(output.getvalue(), content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
         response['Content-Disposition'] = f'attachment; filename="{filename}"'
         end_time = time.time()
@@ -15638,7 +15638,7 @@ class ImportarChurnView(APIView):
             usuario=request.user,
             status='PROCESSANDO'
         )
-        inicio = datetime.now()
+        inicio = timezone.now()
 
         try:
             if arquivo.name.endswith('.csv'):
@@ -15652,7 +15652,7 @@ class ImportarChurnView(APIView):
                         'Formato .xlsb não suportado ou falha ao ler. '
                         'Use arquivo .xlsx ou .csv. Se precisar usar .xlsb, instale: pip install pyxlsb'
                     )
-                    log.finalizado_em = datetime.now()
+                    log.finalizado_em = timezone.now()
                     log.save()
                     return Response({
                         'error': log.mensagem_erro
@@ -15762,7 +15762,7 @@ class ImportarChurnView(APIView):
                         # Marca como cancelado (apareceu no CHURN)
                         if contrato.status_contrato != 'CANCELADO':
                             contrato.status_contrato = 'CANCELADO'
-                            contrato.data_cancelamento = pd.to_datetime(row.get('DT_RETIRADA')).date() if pd.notna(row.get('DT_RETIRADA')) else datetime.now().date()
+                            contrato.data_cancelamento = pd.to_datetime(row.get('DT_RETIRADA')).date() if pd.notna(row.get('DT_RETIRADA')) else timezone.localdate()
                             contrato.motivo_cancelamento = str(row.get('MOTIVO_RETIRADA', '')) if pd.notna(row.get('MOTIVO_RETIRADA')) else 'CHURN'
                             contrato.elegivel_bonus = False
                             contrato.save()
@@ -15785,7 +15785,7 @@ class ImportarChurnView(APIView):
             )
 
             # Atualizar log
-            fim = datetime.now()
+            fim = timezone.now()
             log.finalizado_em = fim
             log.duracao_segundos = int((fim - inicio).total_seconds())
             log.total_processadas = criados_churn + atualizados_churn
@@ -15823,7 +15823,7 @@ class ImportarChurnView(APIView):
             # Atualizar log com erro
             log.status = 'ERRO'
             log.mensagem_erro = str(e)
-            log.finalizado_em = datetime.now()
+            log.finalizado_em = timezone.now()
             log.save()
             
             return Response({'error': f'Erro ao processar arquivo: {str(e)}'}, status=500)
@@ -15955,7 +15955,7 @@ class ExportarM10View(APIView):
 
         # Retorna arquivo
         response = HttpResponse(content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
-        response['Content-Disposition'] = f'attachment; filename=bonus_m10_{datetime.now().strftime("%Y%m%d")}.xlsx'
+        response['Content-Disposition'] = f'attachment; filename=bonus_m10_{timezone.localtime().strftime("%Y%m%d")}.xlsx'
         wb.save(response)
         return response
 
@@ -15976,9 +15976,9 @@ class ExportarAgendamentosDiaView(APIView):
             try:
                 data_filtro = datetime.strptime(data_str, '%Y-%m-%d').date()
             except ValueError:
-                data_filtro = date.today()
+                data_filtro = timezone.localdate()
         else:
-            data_filtro = date.today()
+            data_filtro = timezone.localdate()
         
         # Busca vendas agendadas para a data
         vendas = Venda.objects.filter(
@@ -16253,7 +16253,7 @@ class ExportarAgendadosPendentesEsteiraView(APIView):
         ws_resumo.column_dimensions['A'].width = 28
         ws_resumo.column_dimensions['B'].width = 22
 
-        filename = f'esteira_agendados_pendentes_{datetime.now().strftime("%Y%m%d_%H%M")}.xlsx'
+        filename = f'esteira_agendados_pendentes_{timezone.localtime().strftime("%Y%m%d_%H%M")}.xlsx'
         response = HttpResponse(
             content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
         )
@@ -17014,7 +17014,7 @@ def _antecipar_instalacao_queryset_vendas(request):
 
 def _antecipar_instalacao_queryset_vendas_reparo(request):
     """Retorna queryset de Venda INSTALADAS com data_instalacao até 14 dias atrás (para solicitar reparo)."""
-    hoje = date.today()
+    hoje = timezone.localdate()
     data_limite = hoje - timedelta(days=14)
     base = Venda.objects.filter(
         ativo=True,
@@ -18580,7 +18580,7 @@ class FaturaM10ListView(generics.ListCreateAPIView):
 
         defaults = {
             'valor': contrato.valor_fatura_fpd or 0,
-            'data_vencimento': contrato.data_vencimento_fpd or date.today(),
+            'data_vencimento': contrato.data_vencimento_fpd or timezone.localdate(),
             'data_pagamento': contrato.data_pagamento_fpd,
             'status': status_m10,
         }
@@ -18711,7 +18711,7 @@ class BuscarFaturaNioView(APIView):
                 ).first()
                 
                 if fatura and fatura.data_disponibilidade:
-                    hoje = date.today()
+                    hoje = timezone.localdate()
                     if fatura.data_disponibilidade > hoje:
                         dias_faltam = (fatura.data_disponibilidade - hoje).days
                         return Response({
@@ -18859,7 +18859,7 @@ class BuscarFaturaNioView(APIView):
                         numero_fatura=numero_fatura,
                         defaults={
                             'valor': dados['valor'] or 0,
-                            'data_vencimento': dados['data_vencimento'] or datetime.now().date(),
+                            'data_vencimento': dados['data_vencimento'] or timezone.localdate(),
                             'status': 'NAO_PAGO'
                         }
                     )
@@ -18975,7 +18975,7 @@ def _run_buscar_faturas_safra_background(historico_id, param, numero_fatura_filt
             data_instalacao__lt=data_fim,
             status_contrato='ATIVO'
         ))
-        hoje = date.today()
+        hoje = timezone.localdate()
         resultados = {
             'total_contratos': len(contratos),
             'processados': 0,

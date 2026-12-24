@@ -12,6 +12,7 @@ from typing import Optional
 
 import requests
 from django.conf import settings
+from django.utils import timezone
 
 # Lock para evitar dois downloads de PDF simultâneos (evita fechar browser do outro)
 _pdf_download_lock = threading.Lock()
@@ -336,7 +337,7 @@ def buscar_fatura_segunda_via_site(cpf: str, incluir_pdf: bool = False, headless
             if incluir_pdf:
                 downloads_dir = os.path.join(settings.BASE_DIR, "downloads")
                 os.makedirs(downloads_dir, exist_ok=True)
-                ddmmaaaa = data_vencimento.strftime("%d%m%Y") if data_vencimento else datetime.now().strftime("%d%m%Y")
+                ddmmaaaa = data_vencimento.strftime("%d%m%Y") if data_vencimento else timezone.localtime().strftime("%d%m%Y")
                 filename = f"{cpf_limpo}_{ddmmaaaa}.pdf"
                 pdf_path = os.path.join(downloads_dir, filename)
                 pdf_por_impressao_ok = False

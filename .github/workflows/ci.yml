@@ -59,8 +59,16 @@ jobs:
             crm_app.tests.test_gdp_preco_service \
             crm_app.tests.test_processar_fila_boas_vindas \
             crm_app.tests.test_whatsapp_webhook_token \
+            crm_app.tests.test_whatsapp_busca_telefone_orm \
             crm_app.tests.test_fpd_chave_importacao \
             crm_app.tests.test_performance_helpers \
             crm_app.tests.test_comissao_folha_golden \
+            crm_app.tests.test_comissao_folha_adiantamento_sabado \
+            crm_app.tests.test_recompra_folha \
+            crm_app.tests.test_isencao_boleto_volume \
+            crm_app.tests.test_dashboard_comissao_estimada \
+            crm_app.tests.test_plano_comissao_diferenciada \
+            crm_app.tests.test_valor_adiantamento_comissao \
+            crm_app.tests.test_listar_valores_manuais_vendedor \
             --settings=gestao_equipes.settings_test \
             --verbosity=2

@@ -926,7 +926,7 @@ def _salvar_debug_bi(page, nome: str) -> None:
             getattr(settings, "MEDIA_ROOT", tempfile.gettempdir())
         ) / "osab_bi_exports" / "debug"
         debug_dir.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        stamp = timezone.localtime().strftime("%Y%m%d_%H%M%S")
         path = debug_dir / f"{stamp}_{nome}.png"
         page.screenshot(path=str(path), full_page=True)
         logger.info("[OSAB BI] Screenshot debug: %s", path)
@@ -1134,7 +1134,7 @@ def _exportar_dados_layout_atual(frame, page) -> Path:
         btn_export.click(timeout=10000)
     download = dl_info.value
     suggested = download.suggested_filename or f"osab_bi_{int(time.time())}.xlsx"
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    stamp = timezone.localtime().strftime("%Y%m%d_%H%M%S")
     dest = downloads_dir / f"{stamp}_{suggested}"
     download.save_as(str(dest))
     logger.info("[OSAB BI] Download salvo: %s (%s bytes)", dest, dest.stat().st_size)

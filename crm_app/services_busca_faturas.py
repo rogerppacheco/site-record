@@ -154,7 +154,7 @@ class BuscaFaturaService:
         if not contrato.cpf_cliente:
             return stats
         
-        hoje = date.today()
+        hoje = timezone.localdate()
         
         # Buscar faturas pendentes disponíveis
         faturas = FaturaM10.objects.filter(

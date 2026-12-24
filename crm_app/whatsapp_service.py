@@ -10,6 +10,7 @@ from crm_app.services.whatsapp.factory import (
     get_whatsapp_provider,
 )
 from crm_app.services.whatsapp.phone_utils import destino_zapi, formatar_telefone_br
+from django.utils import timezone
 
 try:
     from PIL import Image, ImageDraw, ImageFont
@@ -705,7 +706,7 @@ class WhatsAppService:
             # 5. RODAPÉ
             d.line([(0, 1000), (W, 1000)], fill=(220, 220, 220), width=2)
             periodo = dados.get('periodo', '')
-            d.text((W/2, 1040), f"Período: {periodo} | Atualizado em {datetime.now().strftime('%H:%M')}", fill=cor_texto_sec, anchor="mm", font=ImageFont.load_default())
+            d.text((W/2, 1040), f"Período: {periodo} | Atualizado em {timezone.localtime().strftime('%H:%M')}", fill=cor_texto_sec, anchor="mm", font=ImageFont.load_default())
 
             buffered = io.BytesIO()
             img.save(buffered, format="PNG")

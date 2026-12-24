@@ -2,6 +2,7 @@ from django.core.management.base import BaseCommand
 from crm_app.models import ContratoM10, FaturaM10
 from crm_app.services_nio import buscar_fatura_nio_por_cpf
 from datetime import datetime
+from django.utils import timezone
 
 
 class Command(BaseCommand):
@@ -77,7 +78,7 @@ class Command(BaseCommand):
                     numero_fatura=1,
                     defaults={
                         'valor': dados['valor'] or 0,
-                        'data_vencimento': dados['data_vencimento'] or datetime.now().date(),
+                        'data_vencimento': dados['data_vencimento'] or timezone.localdate(),
                         'status': 'NAO_PAGO'
                     }
                 )
