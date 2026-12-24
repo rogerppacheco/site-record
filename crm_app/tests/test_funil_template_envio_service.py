@@ -1,7 +1,7 @@
 """Testes unitários — elegibilidade e params dos templates do Funil."""
 from __future__ import annotations
 
-from django.test import SimpleTestCase, override_settings
+from django.test import SimpleTestCase, TestCase, override_settings
 
 from crm_app.services import funil_template_envio_service as svc
 from crm_app.services.whatsapp.nio_templates import (
@@ -17,7 +17,7 @@ class FunilTemplateConstantesTests(SimpleTestCase):
         self.assertNotIn("v2", TEMPLATE_SELFIE_PENDENTE)
 
 
-class FunilTemplateBioContextoTests(SimpleTestCase):
+class FunilTemplateBioContextoTests(TestCase):
     def test_bio_elegivel_com_nome_telefone_protocolo(self):
         from unittest.mock import patch
 
@@ -82,7 +82,7 @@ class FunilTemplateBioContextoTests(SimpleTestCase):
         self.assertTrue(resumo["assertiva_no_envio"])
 
 
-class FunilTemplateChurnInteresseTests(SimpleTestCase):
+class FunilTemplateChurnInteresseTests(TestCase):
     def test_churn_exige_adimplente(self):
         ctx = svc.montar_contexto_churn(
             {

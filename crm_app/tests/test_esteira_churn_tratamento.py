@@ -7,13 +7,15 @@ from rest_framework import status
 from rest_framework.test import APITestCase
 
 from crm_app.churn_os_utils import os_variantes
-from crm_app.models import Cliente, ImportacaoChurn, StatusCRM, Venda
+from crm_app.models import Cliente, ImportacaoChurn, Operadora, Plano, StatusCRM, Venda
 from usuarios.models import Perfil, Usuario
 
 
 class EsteiraChurnTratamentoTests(APITestCase):
     @classmethod
     def setUpTestData(cls):
+        cls.operadora = Operadora.objects.create(nome='NIO', ativo=True)
+        cls.plano = Plano.objects.create(nome='500MB FIBRA', valor='99.90', operadora=cls.operadora)
         cls.perfil_gestao = Perfil.objects.create(cod_perfil='DIR2', nome='Diretoria')
         cls.perfil_vend = Perfil.objects.create(cod_perfil='VND2', nome='Vendedor')
         cls.gestor = Usuario.objects.create_user(
@@ -34,15 +36,16 @@ class EsteiraChurnTratamentoTests(APITestCase):
         cls.st_inst = StatusCRM.objects.create(nome='INSTALADA', tipo='Esteira', estado='FECHADO')
 
     def setUp(self):
-        hoje = timezone.localdate()
+        ref_junho = date(2025, 6, 15)
         self.venda = Venda.objects.create(
             vendedor=self.vendedor,
             cliente=self.cliente,
+            plano=self.plano,
             status_tratamento=self.st_cad,
             status_esteira=self.st_inst,
             ordem_servico='09761234',
-            data_instalacao=hoje,
-            data_abertura=timezone.make_aware(datetime.combine(hoje.replace(day=1), datetime.min.time())),
+            data_instalacao=date(2025, 6, 10),
+            data_abertura=timezone.make_aware(datetime.combine(date(2025, 6, 1), datetime.min.time())),
             ativo=True,
         )
         ImportacaoChurn.objects.create(
@@ -53,7 +56,7 @@ class EsteiraChurnTratamentoTests(APITestCase):
             cd_tr_vdd_original='TT999',
             anomes_gross='202506',
             anomes_retirada='202506',
-            dt_retirada=hoje,
+            dt_retirada=ref_junho,
         )
 
     def test_os_variantes_zeros(self):
@@ -105,6 +108,7 @@ class EsteiraChurnTratamentoTests(APITestCase):
         Venda.objects.create(
             vendedor=self.vendedor,
             cliente=outro,
+            plano=self.plano,
             status_tratamento=self.st_cad,
             status_esteira=self.st_inst,
             ordem_servico='11112222',

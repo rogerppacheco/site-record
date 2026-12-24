@@ -1,9 +1,9 @@
-from django.test import SimpleTestCase
+from django.test import TestCase
 
 from crm_app.whatsapp_webhook_fastpath import avaliar_fastpath_zapi
 
 
-class WhatsappWebhookFastpathTests(SimpleTestCase):
+class WhatsappWebhookFastpathTests(TestCase):
     def test_ignora_grupo_sem_formato_gc(self):
         payload = {
             'isGroup': True,
