@@ -9,7 +9,7 @@ import time
 from datetime import datetime, date
 from decimal import Decimal
 from typing import Dict, List, Optional
-from django.db import transaction
+from django.db import models, transaction
 from django.utils import timezone
 from crm_app.models import FaturaM10, HistoricoBuscaFatura, ContratoM10
 from crm_app.services_nio import buscar_fatura_nio_por_cpf, buscar_todas_faturas_nio_por_cpf

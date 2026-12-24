@@ -1452,6 +1452,7 @@ def _executar_analise_credito_background_impl(telefone: str, usuario_id: int, do
         _run_django_sync(_salvar_e_enviar)
     except Exception as e:
         logger.exception("[CRÉDITO] Erro ao executar análise: %s", e)
+        err_msg = str(e)
         tempo_decorrido_erro = round(time.time() - tempo_inicio, 1)
         if automacao:
             try:
@@ -1463,9 +1464,9 @@ def _executar_analise_credito_background_impl(telefone: str, usuario_id: int, do
                 liberar_bo(bo_usuario.id, telefone)
             except Exception:
                 pass
-            _marcar_hist(False, str(e))
+            _marcar_hist(False, err_msg)
             _resetar_sessao_credito(telefone)
-            msg_erro = f"❌ Erro ao consultar crédito: {e}\n\nDigite *CRÉDITO* para tentar novamente.\n\n⏱ _{tempo_decorrido_erro}s_"
+            msg_erro = f"❌ Erro ao consultar crédito: {err_msg}\n\nDigite *CRÉDITO* para tentar novamente.\n\n⏱ _{tempo_decorrido_erro}s_"
             WhatsAppService().enviar_mensagem_texto(telefone, msg_erro)
         _run_django_sync(_erro_cleanup)
 
@@ -1823,6 +1824,7 @@ def _executar_consulta_pedido_background(telefone: str, usuario_id: int, cpf: st
         _run_django_sync(_finalizar)
     except Exception as e:
         logger.exception("[PEDIDO] Erro ao executar consulta: %s", e)
+        err_msg = str(e)
         tempo_decorrido_erro = round(time.time() - tempo_inicio, 1)
         if automacao:
             try:
@@ -1835,10 +1837,10 @@ def _executar_consulta_pedido_background(telefone: str, usuario_id: int, cpf: st
                 liberar_bo(bo_usuario.id, telefone)
             except Exception:
                 pass
-            _marcar_hist(False, str(e))
+            _marcar_hist(False, err_msg)
             _resetar_sessao_pedido(telefone)
             msg_erro = (
-                f"❌ Erro ao consultar pedido: {e}\n\n"
+                f"❌ Erro ao consultar pedido: {err_msg}\n\n"
                 f"Digite *PEDIDO* para tentar novamente.\n\n⏱ _{tempo_decorrido_erro}s_"
             )
             WhatsAppService().enviar_mensagem_texto(telefone, msg_erro)
@@ -2093,6 +2095,7 @@ def _executar_consulta_status_online_background(
     except Exception as e:
         logger.exception("[STATUS ONLINE] Erro: %s", e)
         tempo_decorrido = round(time.time() - tempo_inicio, 1)
+        err_msg = str(e)
         if automacao:
             try:
                 automacao._fechar_sessao()
@@ -2103,7 +2106,7 @@ def _executar_consulta_status_online_background(
                 liberar_bo(bo_usuario.id, telefone)
             except Exception:
                 pass
-            _marcar_hist(False, str(e))
+            _marcar_hist(False, err_msg)
             # Resetar sessão só se for a consulta atual
             if run_id:
                 try:
@@ -2124,7 +2127,7 @@ def _executar_consulta_status_online_background(
                     pass
             WhatsAppService().enviar_mensagem_texto(
                 telefone,
-                f"❌ Erro na consulta online (PAP): {e}\n\nDigite *STATUS* para tentar novamente.\n\n⏱ _{tempo_decorrido}s_"
+                f"❌ Erro na consulta online (PAP): {err_msg}\n\nDigite *STATUS* para tentar novamente.\n\n⏱ _{tempo_decorrido}s_"
             )
         _run_django_sync(_erro_cleanup)
     finally:
@@ -2309,6 +2312,7 @@ def _executar_envio_link_pagamento_background(
         _run_django_sync(_finalizar)
     except Exception as e:
         logger.exception("[LINK PAGAMENTO] Erro: %s", e)
+        err_msg = str(e)
         tempo_decorrido = round(time.time() - tempo_inicio, 1)
 
         def _erro_cleanup():
@@ -2316,7 +2320,7 @@ def _executar_envio_link_pagamento_background(
                 liberar_bo(bo_usuario.id, telefone)
             except Exception:
                 pass
-            _marcar_hist(False, str(e))
+            _marcar_hist(False, err_msg)
             try:
                 s = SessaoWhatsapp.objects.get(telefone=telefone)
                 s.etapa = 'inicial'
@@ -2326,7 +2330,7 @@ def _executar_envio_link_pagamento_background(
                 pass
             WhatsAppService().enviar_mensagem_texto(
                 telefone,
-                f"❌ Erro ao reenviar o link de pagamento: {e}\n\n"
+                f"❌ Erro ao reenviar o link de pagamento: {err_msg}\n\n"
                 f"Digite *LINK* para tentar novamente.\n\n⏱ _{tempo_decorrido}s_",
             )
 
@@ -4279,6 +4283,7 @@ def _processar_etapa_venda(telefone: str, mensagem: str, sessao, etapa: str, web
                             _executar_ops_django_sync(_sync_comp_resposta)
                 except Exception as e:
                     logger.exception(f"[PAP Worker] Erro ao processar comando: {e}")
+                    err_msg = str(e)
                     retry_count = cmd.get('_retry_count', 0)
                     if retry_count < 1:
                         try:
@@ -4301,7 +4306,7 @@ def _processar_etapa_venda(telefone: str, mensagem: str, sessao, etapa: str, web
                             with _automacoes_lock:
                                 if sessao_id in _automacoes_pap_ativas:
                                     _automacoes_pap_ativas[sessao_id]['dados'] = d
-                            err_str = str(e).lower()
+                            err_str = err_msg.lower()
                             if "timeout" in err_str or "timed out" in err_str:
                                 msg_erro = (
                                     "⏱ O site está demorando para responder na etapa atual.\n\n"
@@ -4309,7 +4314,7 @@ def _processar_etapa_venda(telefone: str, mensagem: str, sessao, etapa: str, web
                                 )
                             else:
                                 msg_erro = (
-                                    f"❌ Ocorreu um erro: {e}\n\n"
+                                    f"❌ Ocorreu um erro: {err_msg}\n\n"
                                     "Seus dados foram salvos. Digite *REPETIR* para tentar a última etapa novamente ou *CANCELAR* para sair."
                                 )
                             WhatsAppService().enviar_mensagem_texto(telefone, msg_erro)
@@ -4318,7 +4323,7 @@ def _processar_etapa_venda(telefone: str, mensagem: str, sessao, etapa: str, web
                             try:
                                 WhatsAppService().enviar_mensagem_texto(
                                     telefone,
-                                    f"❌ Erro: {e}\n\nDigite *VENDER* para tentar novamente."
+                                    f"❌ Erro: {err_msg}\n\nDigite *VENDER* para tentar novamente."
                                 )
                             except Exception:
                                 pass
@@ -5337,6 +5342,7 @@ def _processar_etapa_venda(telefone: str, mensagem: str, sessao, etapa: str, web
                             _executar_ops_django_sync(_sync_comp_resposta)
                 except Exception as e:
                     logger.exception(f"[PAP Worker] Erro ao processar comando: {e}")
+                    err_msg = str(e)
                     retry_count = cmd.get('_retry_count', 0)
                     if retry_count < 1:
                         try:
@@ -5359,7 +5365,7 @@ def _processar_etapa_venda(telefone: str, mensagem: str, sessao, etapa: str, web
                             with _automacoes_lock:
                                 if sessao_id in _automacoes_pap_ativas:
                                     _automacoes_pap_ativas[sessao_id]['dados'] = d
-                            err_str = str(e).lower()
+                            err_str = err_msg.lower()
                             if "timeout" in err_str or "timed out" in err_str:
                                 msg_erro = (
                                     "⏱ O site está demorando para responder na etapa atual.\n\n"
@@ -5367,7 +5373,7 @@ def _processar_etapa_venda(telefone: str, mensagem: str, sessao, etapa: str, web
                                 )
                             else:
                                 msg_erro = (
-                                    f"❌ Ocorreu um erro: {e}\n\n"
+                                    f"❌ Ocorreu um erro: {err_msg}\n\n"
                                     "Seus dados foram salvos. Digite *REPETIR* para tentar a última etapa novamente ou *CANCELAR* para sair."
                                 )
                             WhatsAppService().enviar_mensagem_texto(telefone, msg_erro)
@@ -5376,7 +5382,7 @@ def _processar_etapa_venda(telefone: str, mensagem: str, sessao, etapa: str, web
                             try:
                                 WhatsAppService().enviar_mensagem_texto(
                                     telefone,
-                                    f"❌ Erro: {e}\n\nDigite *VENDER* para tentar novamente."
+                                    f"❌ Erro: {err_msg}\n\nDigite *VENDER* para tentar novamente."
                                 )
                             except Exception:
                                 pass
@@ -6960,6 +6966,8 @@ def _executar_venda_pap_background(
         if _hist_fechado['done'] or not bo_usuario_hist:
             return
         try:
+            from crm_app.pool_bo_pap import atualizar_historico_consulta_pap_resultado
+
             atualizar_historico_consulta_pap_resultado(
                 vendedor_telefone=telefone,
                 bo_usuario=bo_usuario_hist,
@@ -6969,7 +6977,7 @@ def _executar_venda_pap_background(
             )
             _hist_fechado['done'] = True
         except Exception:
-            pass
+            logger.exception("[VENDA PAP] Erro ao atualizar histórico da consulta PAP")
 
     def resetar_sessao_e_liberar_bo(sucesso: bool = False, mensagem: str = ""):
         """Reseta sessão e libera o BO para o pool"""

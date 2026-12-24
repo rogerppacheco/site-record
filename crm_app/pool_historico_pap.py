@@ -9,10 +9,13 @@ quem pode reservar o slot e aparece em `login_pap` da busca.
 from __future__ import annotations
 
 import logging
-from typing import Optional, Tuple
+from typing import TYPE_CHECKING, Optional, Tuple
 
 from django.db import transaction
 from django.db.models import Q
+
+if TYPE_CHECKING:
+    from usuarios.models import Usuario
 
 logger = logging.getLogger(__name__)
 

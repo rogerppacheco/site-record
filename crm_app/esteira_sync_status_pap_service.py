@@ -10,11 +10,14 @@ import threading
 import time
 from collections import deque
 from datetime import datetime, timedelta
-from typing import Any, Deque, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Deque, Dict, List, Optional, Tuple
 
 from django.conf import settings
 from django.db.models import Case, IntegerField, Q, Value, When
 from django.utils import timezone
+
+if TYPE_CHECKING:
+    from crm_app.models import SyncStatusEsteiraExecucao
 
 logger = logging.getLogger(__name__)
 
@@ -889,6 +892,7 @@ def tentar_iniciar_automatico() -> bool:
         executar_job(execucao.id)
     except Exception as e:
         logger.exception('[SYNC ESTEIRA] Erro fatal execução automática #%s: %s', execucao.id, e)
+        err_msg = str(e)[:2000]
         try:
             _run_django_sync(
                 lambda: SyncStatusEsteiraExecucao.objects.filter(
@@ -899,7 +903,7 @@ def tentar_iniciar_automatico() -> bool:
                     ],
                 ).update(
                     status=SyncStatusEsteiraExecucao.STATUS_ERRO,
-                    mensagem_erro=str(e)[:2000],
+                    mensagem_erro=err_msg,
                     finalizado_em=timezone.now(),
                 ),
                 timeout_seconds=60,
@@ -931,11 +935,12 @@ def criar_e_iniciar_execucao_manual(*, usuario=None) -> Tuple[Optional[int], Opt
             executar_job(execucao.id)
         except Exception as e:
             logger.exception('[SYNC ESTEIRA] Erro fatal execução #%s: %s', execucao.id, e)
+            err_msg = str(e)
             try:
                 _run_django_sync(
                     lambda: SyncStatusEsteiraExecucao.objects.filter(pk=execucao.id).update(
                         status=SyncStatusEsteiraExecucao.STATUS_ERRO,
-                        mensagem_erro=str(e)[:2000],
+                        mensagem_erro=err_msg[:2000],
                         finalizado_em=timezone.now(),
                     ),
                     timeout_seconds=60,
@@ -943,13 +948,13 @@ def criar_e_iniciar_execucao_manual(*, usuario=None) -> Tuple[Optional[int], Opt
             except Exception:
                 SyncStatusEsteiraExecucao.objects.filter(pk=execucao.id).update(
                     status=SyncStatusEsteiraExecucao.STATUS_ERRO,
-                    mensagem_erro=str(e)[:2000],
+                    mensagem_erro=err_msg[:2000],
                     finalizado_em=timezone.now(),
                 )
             try:
                 _run_django_sync(
                     lambda: _enviar_relatorio_destinatarios(
-                        f'❌ *Sync esteira PAP* falhou (#{execucao.id})\n\n{str(e)[:500]}'
+                        f'❌ *Sync esteira PAP* falhou (#{execucao.id})\n\n{err_msg[:500]}'
                     ),
                     timeout_seconds=120,
                 )

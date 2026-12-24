@@ -500,7 +500,7 @@ def consultar_biometria_brpronto_view(request):
         try:
             venda = filtrar_vendas_por_operadora(
                 Venda.objects.select_related("cliente"),
-                user,
+                request.user,
             ).get(pk=venda_id)
         except Venda.DoesNotExist:
             return Response({"ok": False, "error": "Venda não encontrada."}, status=404)

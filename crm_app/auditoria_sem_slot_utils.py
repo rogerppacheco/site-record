@@ -2,6 +2,8 @@
 import base64
 import logging
 
+from django.contrib.auth import get_user_model
+
 from .models import AnteciparInstalacaoConfig, AuditoriaSemSlotGC
 from .services.destinos_operacionais_service import obter_destinos_operacionais
 from .whatsapp_service import WhatsAppService

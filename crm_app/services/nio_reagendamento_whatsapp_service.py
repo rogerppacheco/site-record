@@ -270,8 +270,9 @@ def _iniciar_thread(execucao_id: int) -> None:
             executar_job(execucao_id)
         except Exception as e:
             logger.exception('[NIO REAGENDAMENTO] Erro fatal execução #%s: %s', execucao_id, e)
+            err_msg = str(e)
             try:
-                _run_django_sync(lambda: _marcar_execucao_erro(execucao_id, str(e)))
+                _run_django_sync(lambda: _marcar_execucao_erro(execucao_id, err_msg))
             except Exception:
                 pass
         finally:
@@ -442,7 +443,8 @@ def executar_job(execucao_id: int) -> bool:
 
         except Exception as e:
             logger.exception('[NIO REAGENDAMENTO] Falha sessão WhatsApp: %s', e)
-            return _run_django_sync(lambda: _finalizar_job_nio(_execucao_id, erro=str(e)))
+            err_msg = str(e)
+            return _run_django_sync(lambda: _finalizar_job_nio(_execucao_id, erro=err_msg))
 
         return _run_django_sync(lambda: _finalizar_job_nio(_execucao_id))
 

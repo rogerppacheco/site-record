@@ -13,11 +13,15 @@ import logging
 import random
 import re
 from datetime import timedelta
-from typing import Optional, Tuple
+from typing import TYPE_CHECKING, Optional, Tuple
 
 from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
+
+if TYPE_CHECKING:
+    from crm_app.models import FilaEsperaPAP
+    from usuarios.models import Usuario
 
 logger = logging.getLogger(__name__)
 

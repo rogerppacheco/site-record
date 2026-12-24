@@ -391,6 +391,10 @@ class EvolutionProvider(WhatsAppProvider):
         return None
 
 def _evo_cfg(name: str, default: str = "") -> str:
+    try:
+        from django.conf import settings as django_settings
+    except Exception:
+        django_settings = None
     val = ""
     if django_settings is not None:
         val = getattr(django_settings, name, None) or ""
