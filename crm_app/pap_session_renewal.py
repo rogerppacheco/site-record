@@ -136,8 +136,17 @@ def _liberar_bo(bo) -> None:
         )
 
 
-def renovar_sessao_bo(bo, *, telefone_aviso: str = "") -> Tuple[bool, str]:
-    """Abre o PAP com a sessão do BO e persiste se o login OK (com MFA se preciso)."""
+def renovar_sessao_bo(
+    bo,
+    *,
+    telefone_aviso: str = "",
+    warm_holder: Optional[Any] = None,
+) -> Tuple[bool, str]:
+    """Abre o PAP com a sessão do BO e persiste se o login OK (com MFA se preciso).
+
+    Quando `warm_holder` é informado (worker dedicado), reaproveita o mesmo
+    BrowserContext quente na mesma OS thread sem abrir um 2º Chromium paralelo.
+    """
     from crm_app.services_pap_nio import PAPNioAutomation
 
     matricula = (getattr(bo, "matricula", "") or "").strip()
@@ -147,6 +156,21 @@ def renovar_sessao_bo(bo, *, telefone_aviso: str = "") -> Tuple[bool, str]:
 
     telefones = telefones_aviso_renew()
     telefone = (telefone_aviso or "").strip() or (telefones[0] if telefones else "")
+    telefone_destino = ",".join(telefones) if len(telefones) > 1 else telefone
+
+    if warm_holder is not None:
+        try:
+            ok, msg = warm_holder.renovar_sessao(bo, telefone_aviso=telefone_destino)
+            if ok:
+                marcar_renovacao_ok(matricula)
+                logger.info("[PAP RENEW] Renovação quente: sessão OK para %s (%s)", matricula, msg)
+                return True, msg or "ok"
+            logger.warning("[PAP RENEW] Renovação quente: falhou para %s — %s", matricula, msg)
+            return False, msg or "falha"
+        except Exception as exc:
+            logger.exception("[PAP RENEW] Renovação quente: exceção para %s", matricula)
+            return False, str(exc)
+
     # Vários números: o Playwright notifica o primeiro; os demais recebem cópia no aviso.
     pap = PAPNioAutomation(
         matricula_pap=matricula,
@@ -188,6 +212,7 @@ def renovar_sessoes_pap_pendentes(
     *,
     max_bos: int = 1,
     force: bool = False,
+    warm_holder: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """
     Renova até `max_bos` robôs livres cuja última renovação passou do intervalo.
@@ -219,7 +244,10 @@ def renovar_sessoes_pap_pendentes(
             continue
         resumo["tentados"] += 1
         try:
-            ok, msg = renovar_sessao_bo(bo)
+            if warm_holder is not None:
+                ok, msg = renovar_sessao_bo(bo, warm_holder=warm_holder)
+            else:
+                ok, msg = renovar_sessao_bo(bo)
             resumo["detalhes"].append(
                 {"matricula": bo.matricula, "ok": ok, "mensagem": (msg or "")[:300]}
             )
@@ -252,12 +280,12 @@ def marcar_ciclo_renew_executado(agora: Optional[float] = None) -> None:
     _ultimo_ciclo_renew_monotonic = time.monotonic() if agora is None else agora
 
 
-def tentar_renovacao_no_idle_worker() -> Optional[Dict[str, Any]]:
+def tentar_renovacao_no_idle_worker(*, warm_holder: Optional[Any] = None) -> Optional[Dict[str, Any]]:
     """Hook do run_pap_worker: no máximo um BO por ciclo de intervalo."""
     if not deve_tentar_renovacao_no_idle():
         return None
     marcar_ciclo_renew_executado()
-    resumo = renovar_sessoes_pap_pendentes(max_bos=1)
+    resumo = renovar_sessoes_pap_pendentes(max_bos=1, warm_holder=warm_holder)
     if resumo.get("tentados"):
         logger.info(
             "[PAP RENEW] Ciclo idle: tentados=%s ok=%s falha=%s",

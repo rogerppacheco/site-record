@@ -1069,19 +1069,51 @@ def _executar_analise_credito_background_impl(telefone: str, usuario_id: int, do
         # Crédito precisa ser rápido: screenshots/trace desativados por padrão neste fluxo.
         capture_screenshots = getattr(settings, 'PAP_CAPTURE_SCREENSHOTS_CREDITO', False)
         optimize_for_credit = getattr(settings, 'PAP_CREDITO_FAST_MODE', True)
-        automacao = PAPNioAutomation(
-            matricula_pap=bo_usuario.matricula_pap,
-            senha_pap=bo_usuario.senha_pap,
-            vendedor_nome=f"Credito-{usuario.username}",
-            headless=headless,
-            capture_screenshots=capture_screenshots,
-            optimize_for_credit=optimize_for_credit,
-            telefone_aviso_mfa=telefone,
+        from crm_app.pap_worker_warm_session import (
+            adquirir_automacao_pap,
+            liberar_automacao_pap,
+            obter_holder_thread_atual,
         )
+        gerenciada_pelo_holder = False
+
+        def _encerrar_automacao(sucesso_job: bool = True, exc_job: Exception | None = None):
+            nonlocal automacao
+            if automacao is None:
+                return
+            inst = automacao
+            automacao = None
+            liberar_automacao_pap(
+                inst,
+                gerenciada_pelo_holder=gerenciada_pelo_holder,
+                sucesso=sucesso_job,
+                exc=exc_job,
+            )
+
         t0 = time.time()
-        sucesso, msg = automacao.iniciar_sessao()
+        if obter_holder_thread_atual() is not None:
+            automacao, gerenciada_pelo_holder, sucesso, msg = adquirir_automacao_pap(
+                matricula_pap=bo_usuario.matricula_pap,
+                senha_pap=bo_usuario.senha_pap,
+                vendedor_nome=f"Credito-{usuario.username}",
+                headless=headless,
+                capture_screenshots=capture_screenshots,
+                optimize_for_credit=optimize_for_credit,
+                telefone_aviso_mfa=telefone,
+            )
+        else:
+            automacao = PAPNioAutomation(
+                matricula_pap=bo_usuario.matricula_pap,
+                senha_pap=bo_usuario.senha_pap,
+                vendedor_nome=f"Credito-{usuario.username}",
+                headless=headless,
+                capture_screenshots=capture_screenshots,
+                optimize_for_credit=optimize_for_credit,
+                telefone_aviso_mfa=telefone,
+            )
+            sucesso, msg = automacao.iniciar_sessao()
         tempos['login'] = round(time.time() - t0, 1)
         if not sucesso:
+            _encerrar_automacao(sucesso_job=False)
             liberar_bo(bo_usuario.id, telefone)
             _marcar_hist(False, msg)
             WhatsAppService().enviar_mensagem_texto(telefone, f"❌ Erro ao acessar PAP: {msg}\n\nDigite *CRÉDITO* para tentar novamente.")
@@ -1098,7 +1130,7 @@ def _executar_analise_credito_background_impl(telefone: str, usuario_id: int, do
 
         ok_prep, msg_prep = automacao._preparar_novo_pedido_etapa1()
         if not ok_prep:
-            automacao._fechar_sessao()
+            _encerrar_automacao(sucesso_job=False)
             liberar_bo(bo_usuario.id, telefone)
             _marcar_hist(False, msg_prep)
             WhatsAppService().enviar_mensagem_texto(
@@ -1206,7 +1238,7 @@ def _executar_analise_credito_background_impl(telefone: str, usuario_id: int, do
             break
         tempos['pedido'] = round(time.time() - t0, 1)
         if not sucesso:
-            automacao._fechar_sessao()
+            _encerrar_automacao(sucesso_job=False)
             liberar_bo(bo_usuario.id, telefone)
             _marcar_hist(False, msg)
             WhatsAppService().enviar_mensagem_texto(telefone, f"❌ Erro ao iniciar pedido: {msg}\n\nDigite *CRÉDITO* para tentar novamente.")
@@ -1218,7 +1250,7 @@ def _executar_analise_credito_background_impl(telefone: str, usuario_id: int, do
         ok_tela, msg_tela = automacao.validar_tela_pronta_para_cep()
         tempos['tela'] = round(time.time() - t0, 1)
         if not ok_tela:
-            automacao._fechar_sessao()
+            _encerrar_automacao(sucesso_job=False)
             liberar_bo(bo_usuario.id, telefone)
             _marcar_hist(False, msg_tela)
             WhatsAppService().enviar_mensagem_texto(telefone, f"❌ Página não pronta: {msg_tela}\n\nDigite *CRÉDITO* para tentar novamente.")
@@ -1256,7 +1288,7 @@ def _executar_analise_credito_background_impl(telefone: str, usuario_id: int, do
         logger.info("[CRÉDITO] Tempo: etapa2=%ss (acumulado=%ss)", tempos['etapa2'], round(time.time() - tempo_inicio, 1))
 
         if not sucesso:
-            automacao._fechar_sessao()
+            _encerrar_automacao(sucesso_job=False)
             liberar_bo(bo_usuario.id, telefone)
             _marcar_hist(False, msg)
             prefixo = "" if (msg or "").lstrip().startswith("❌") else "❌ "
@@ -1337,7 +1369,7 @@ def _executar_analise_credito_background_impl(telefone: str, usuario_id: int, do
                 )
         tempos['etapa3'] = round(time.time() - t0, 1)
         if not sucesso:
-            automacao._fechar_sessao()
+            _encerrar_automacao(sucesso_job=False)
             liberar_bo(bo_usuario.id, telefone)
             _marcar_hist(False, msg)
             prefixo = "" if (msg or "").lstrip().startswith("❌") else "❌ "
@@ -1397,7 +1429,7 @@ def _executar_analise_credito_background_impl(telefone: str, usuario_id: int, do
         registro_execucao["origem_contato"] = seletor_contatos.origem_contato
         registro_execucao["contato_utilizado"] = contato.como_dict()
         if erro_contato:
-            automacao._fechar_sessao()
+            _encerrar_automacao(sucesso_job=False)
             liberar_bo(bo_usuario.id, telefone)
             _marcar_hist(False, erro_contato)
             if erro_contato.lstrip().startswith("❌"):
@@ -1432,7 +1464,7 @@ def _executar_analise_credito_background_impl(telefone: str, usuario_id: int, do
             tempos.get('etapa3', '-'),
             tempos.get('etapa4', '-'),
         )
-        automacao._fechar_sessao()  # fechar na thread do Playwright
+        _encerrar_automacao(sucesso_job=True)  # mantém warm holder ou fecha sessão
         # Playwright cria event loop na thread; ORM/WhatsApp precisam rodar em thread sem event loop
         def _salvar_e_enviar():
             import django.db
@@ -1481,7 +1513,7 @@ def _executar_analise_credito_background_impl(telefone: str, usuario_id: int, do
         tempo_decorrido_erro = round(time.time() - tempo_inicio, 1)
         if automacao:
             try:
-                automacao._fechar_sessao()
+                _encerrar_automacao(sucesso_job=False, exc_job=e)
             except Exception:
                 pass
         def _erro_cleanup():
@@ -1780,21 +1812,53 @@ def _executar_consulta_pedido_background(telefone: str, usuario_id: int, cpf: st
         bo_liberado = True
         liberar_bo(bo_usuario.id, telefone)
 
+    gerenciada_pelo_holder = False
+
+    def _encerrar_automacao(sucesso_job: bool = True, exc_job: Exception | None = None):
+        nonlocal automacao
+        if automacao is None:
+            return
+        inst = automacao
+        automacao = None
+        from crm_app.pap_worker_warm_session import liberar_automacao_pap
+        liberar_automacao_pap(
+            inst,
+            gerenciada_pelo_holder=gerenciada_pelo_holder,
+            sucesso=sucesso_job,
+            exc=exc_job,
+        )
+
     try:
         headless = getattr(settings, 'PAP_HEADLESS', True)
         capture_screenshots = getattr(settings, 'PAP_CAPTURE_SCREENSHOTS', False)
-        from crm_app.services_pap_nio import PAP_CONSULTA_OS_URL
-        automacao = PAPNioAutomation(
-            matricula_pap=bo_usuario.matricula_pap,
-            senha_pap=bo_usuario.senha_pap,
-            vendedor_nome=f"Pedido-{usuario.username}",
-            headless=headless,
-            capture_screenshots=capture_screenshots,
-            telefone_aviso_mfa=telefone,
-            url_pos_login=PAP_CONSULTA_OS_URL,
+        from crm_app.pap_worker_warm_session import (
+            adquirir_automacao_pap,
+            obter_holder_thread_atual,
         )
-        sucesso_login, msg_login = automacao.iniciar_sessao()
+        from crm_app.services_pap_nio import PAP_CONSULTA_OS_URL
+        if obter_holder_thread_atual() is not None:
+            automacao, gerenciada_pelo_holder, sucesso_login, msg_login = adquirir_automacao_pap(
+                matricula_pap=bo_usuario.matricula_pap,
+                senha_pap=bo_usuario.senha_pap,
+                vendedor_nome=f"Pedido-{usuario.username}",
+                headless=headless,
+                capture_screenshots=capture_screenshots,
+                telefone_aviso_mfa=telefone,
+                url_pos_login=PAP_CONSULTA_OS_URL,
+            )
+        else:
+            automacao = PAPNioAutomation(
+                matricula_pap=bo_usuario.matricula_pap,
+                senha_pap=bo_usuario.senha_pap,
+                vendedor_nome=f"Pedido-{usuario.username}",
+                headless=headless,
+                capture_screenshots=capture_screenshots,
+                telefone_aviso_mfa=telefone,
+                url_pos_login=PAP_CONSULTA_OS_URL,
+            )
+            sucesso_login, msg_login = automacao.iniciar_sessao()
         if not sucesso_login:
+            _encerrar_automacao(sucesso_job=False)
             tempo_decorrido = round(time.time() - tempo_inicio, 1)
 
             def _falha_login():
@@ -1824,8 +1888,7 @@ def _executar_consulta_pedido_background(telefone: str, usuario_id: int, cpf: st
             cpf_limpo, os_prioridade_crm=os_prioridade_crm
         )
         tempo_decorrido = round(time.time() - tempo_inicio, 1)
-        automacao._fechar_sessao()
-        automacao = None
+        _encerrar_automacao(sucesso_job=sucesso)
 
         def _finalizar():
             import django.db
@@ -1883,10 +1946,9 @@ def _executar_consulta_pedido_background(telefone: str, usuario_id: int, cpf: st
         tempo_decorrido_erro = round(time.time() - tempo_inicio, 1)
         if automacao:
             try:
-                automacao._fechar_sessao()
+                _encerrar_automacao(sucesso_job=False, exc_job=e)
             except Exception:
                 pass
-            automacao = None
 
         def _erro_cleanup():
             try:
@@ -1905,7 +1967,7 @@ def _executar_consulta_pedido_background(telefone: str, usuario_id: int, cpf: st
     finally:
         if automacao:
             try:
-                automacao._fechar_sessao()
+                _encerrar_automacao(sucesso_job=False)
             except Exception:
                 pass
         if not bo_liberado:
@@ -1988,20 +2050,53 @@ def _executar_consulta_status_online_background(
         headless = getattr(settings, 'PAP_HEADLESS', True)
         capture_screenshots = getattr(settings, 'PAP_CAPTURE_SCREENSHOTS', False)
         optimize_fast = getattr(settings, 'PAP_STATUS_FAST_MODE', True)
-        from crm_app.services_pap_nio import PAP_CONSULTA_OS_URL
-        automacao = PAPNioAutomation(
-            matricula_pap=bo_usuario.matricula_pap,
-            senha_pap=bo_usuario.senha_pap,
-            vendedor_nome="Status-Online",
-            headless=headless,
-            capture_screenshots=capture_screenshots,
-            optimize_for_credit=optimize_fast,
-            telefone_aviso_mfa=telefone,
-            # STATUS consulta OS — não validar em novo-pedido (dispara MFA extra).
-            url_pos_login=PAP_CONSULTA_OS_URL,
+        from crm_app.pap_worker_warm_session import (
+            adquirir_automacao_pap,
+            liberar_automacao_pap,
+            obter_holder_thread_atual,
         )
-        sucesso, msg = automacao.iniciar_sessao()
+        from crm_app.services_pap_nio import PAP_CONSULTA_OS_URL
+        gerenciada_pelo_holder = False
+
+        def _encerrar_automacao(sucesso_job: bool = True, exc_job: Exception | None = None):
+            nonlocal automacao
+            if automacao is None:
+                return
+            inst = automacao
+            automacao = None
+            liberar_automacao_pap(
+                inst,
+                gerenciada_pelo_holder=gerenciada_pelo_holder,
+                sucesso=sucesso_job,
+                exc=exc_job,
+            )
+
+        if obter_holder_thread_atual() is not None:
+            automacao, gerenciada_pelo_holder, sucesso, msg = adquirir_automacao_pap(
+                matricula_pap=bo_usuario.matricula_pap,
+                senha_pap=bo_usuario.senha_pap,
+                vendedor_nome="Status-Online",
+                headless=headless,
+                capture_screenshots=capture_screenshots,
+                optimize_for_credit=optimize_fast,
+                telefone_aviso_mfa=telefone,
+                url_pos_login=PAP_CONSULTA_OS_URL,
+            )
+        else:
+            automacao = PAPNioAutomation(
+                matricula_pap=bo_usuario.matricula_pap,
+                senha_pap=bo_usuario.senha_pap,
+                vendedor_nome="Status-Online",
+                headless=headless,
+                capture_screenshots=capture_screenshots,
+                optimize_for_credit=optimize_fast,
+                telefone_aviso_mfa=telefone,
+                # STATUS consulta OS — não validar em novo-pedido (dispara MFA extra).
+                url_pos_login=PAP_CONSULTA_OS_URL,
+            )
+            sucesso, msg = automacao.iniciar_sessao()
         if not sucesso:
+            _encerrar_automacao(sucesso_job=False)
             logger.warning("[STATUS ONLINE] Falha ao iniciar sessão PAP: %s", msg)
 
             def _falha_login():
@@ -2034,7 +2129,7 @@ def _executar_consulta_status_online_background(
             cpf_limpo, numero_os_filtro=os_filtro, os_prioridade_crm=os_prioridade_crm
         )
         tempo_decorrido = round(time.time() - tempo_inicio, 1)
-        automacao._fechar_sessao()
+        _encerrar_automacao(sucesso_job=sucesso)
 
         def _finalizar():
             import django.db
@@ -2165,7 +2260,7 @@ def _executar_consulta_status_online_background(
         err_msg = str(e)
         if automacao:
             try:
-                automacao._fechar_sessao()
+                _encerrar_automacao(sucesso_job=False, exc_job=e)
             except Exception:
                 pass
         def _erro_cleanup():
@@ -2200,7 +2295,7 @@ def _executar_consulta_status_online_background(
     finally:
         if automacao:
             try:
-                automacao._fechar_sessao()
+                _encerrar_automacao(sucesso_job=False)
             except Exception:
                 pass
 
@@ -2269,19 +2364,52 @@ def _executar_envio_link_pagamento_background(
             cpf_limpo[:3] if cpf_limpo else "",
         )
         headless = getattr(settings, 'PAP_HEADLESS', True)
-        from crm_app.services_pap_nio import PAP_CONSULTA_OS_URL
-        automacao = PAPNioAutomation(
-            matricula_pap=bo_usuario.matricula_pap,
-            senha_pap=bo_usuario.senha_pap,
-            vendedor_nome="Link-Pagamento",
-            headless=headless,
-            capture_screenshots=False,
-            optimize_for_credit=getattr(settings, 'PAP_STATUS_FAST_MODE', True),
-            telefone_aviso_mfa=telefone,
-            url_pos_login=PAP_CONSULTA_OS_URL,
+        from crm_app.pap_worker_warm_session import (
+            adquirir_automacao_pap,
+            liberar_automacao_pap,
+            obter_holder_thread_atual,
         )
-        sucesso, msg = automacao.iniciar_sessao()
+        from crm_app.services_pap_nio import PAP_CONSULTA_OS_URL
+        gerenciada_pelo_holder = False
+
+        def _encerrar_automacao(sucesso_job: bool = True, exc_job: Exception | None = None):
+            nonlocal automacao
+            if automacao is None:
+                return
+            inst = automacao
+            automacao = None
+            liberar_automacao_pap(
+                inst,
+                gerenciada_pelo_holder=gerenciada_pelo_holder,
+                sucesso=sucesso_job,
+                exc=exc_job,
+            )
+
+        if obter_holder_thread_atual() is not None:
+            automacao, gerenciada_pelo_holder, sucesso, msg = adquirir_automacao_pap(
+                matricula_pap=bo_usuario.matricula_pap,
+                senha_pap=bo_usuario.senha_pap,
+                vendedor_nome="Link-Pagamento",
+                headless=headless,
+                capture_screenshots=False,
+                optimize_for_credit=getattr(settings, 'PAP_STATUS_FAST_MODE', True),
+                telefone_aviso_mfa=telefone,
+                url_pos_login=PAP_CONSULTA_OS_URL,
+            )
+        else:
+            automacao = PAPNioAutomation(
+                matricula_pap=bo_usuario.matricula_pap,
+                senha_pap=bo_usuario.senha_pap,
+                vendedor_nome="Link-Pagamento",
+                headless=headless,
+                capture_screenshots=False,
+                optimize_for_credit=getattr(settings, 'PAP_STATUS_FAST_MODE', True),
+                telefone_aviso_mfa=telefone,
+                url_pos_login=PAP_CONSULTA_OS_URL,
+            )
+            sucesso, msg = automacao.iniciar_sessao()
         if not sucesso:
+            _encerrar_automacao(sucesso_job=False)
             def _falha_login():
                 liberar_bo(bo_usuario.id, telefone)
                 _marcar_hist(False, msg)
@@ -2314,6 +2442,7 @@ def _executar_envio_link_pagamento_background(
             enviar_link_pagamento=True,
         )
         tempo_decorrido = round(time.time() - tempo_inicio, 1)
+        _encerrar_automacao(sucesso_job=sucesso)
 
         def _finalizar():
             import django.db
@@ -2381,6 +2510,11 @@ def _executar_envio_link_pagamento_background(
         logger.exception("[LINK PAGAMENTO] Erro: %s", e)
         err_msg = str(e)
         tempo_decorrido = round(time.time() - tempo_inicio, 1)
+        if automacao:
+            try:
+                _encerrar_automacao(sucesso_job=False, exc_job=e)
+            except Exception:
+                pass
 
         def _erro_cleanup():
             try:
@@ -2405,7 +2539,7 @@ def _executar_envio_link_pagamento_background(
     finally:
         if automacao:
             try:
-                automacao._fechar_sessao()
+                _encerrar_automacao(sucesso_job=True)
             except Exception:
                 pass
 

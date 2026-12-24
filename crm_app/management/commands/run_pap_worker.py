@@ -10,6 +10,7 @@ import logging
 import signal
 import threading
 import time
+from typing import Optional
 
 from django.conf import settings
 from django.core.management.base import BaseCommand
@@ -21,6 +22,11 @@ from crm_app.db_resilience import (
     retry_on_db_connection_error,
 )
 from crm_app.pap_job_fila import PapJobFila, recuperar_jobs_pap_travados, reivindicar_proximo_job
+from crm_app.pap_worker_warm_session import (
+    PapWarmSessionHolder,
+    ativar_holder_thread_atual,
+    warm_context_enabled,
+)
 from crm_app.services.pap_job_processor import (
     _notificar_falha_definitiva,
     processar_job,
@@ -55,6 +61,9 @@ class Command(BaseCommand):
         self._running = True
         ciclos_sem_job = 0
         timeouts_seguidos = 0
+        warm_ativo = warm_context_enabled()
+        warm_holder: Optional[PapWarmSessionHolder] = PapWarmSessionHolder() if warm_ativo else None
+        ativar_holder_thread_atual(warm_holder)
 
         def _shutdown(signum=None, frame=None):
             self.stdout.write(self.style.WARNING(f"[PAP_WORKER] Sinal {signum} — encerrando..."))
@@ -68,7 +77,7 @@ class Command(BaseCommand):
             label="recuperar_jobs_pap_travados_startup",
         )
         self.stdout.write(self.style.SUCCESS(
-            f"[PAP_WORKER] Iniciado (poll={intervalo}s). "
+            f"[PAP_WORKER] Iniciado (poll={intervalo}s, warm_context={warm_ativo}). "
             f"PAP_WORKER_MODE={getattr(settings, 'PAP_WORKER_MODE', False)} "
             f"recuperacao={stats}"
         ))
@@ -79,101 +88,93 @@ class Command(BaseCommand):
                 f"[PAP_WORKER] Sem credenciais de envio: {', '.join(faltando)}"
             ))
 
-        while self._running:
-            try:
-                # Poll longo sem ORM: descarta conexão ociosa antes de tocar no banco.
-                force_close_db_connections()
+        try:
+            while self._running:
+                try:
+                    # Poll longo sem ORM: descarta conexão ociosa antes de tocar no banco.
+                    force_close_db_connections()
 
-                # A cada ~30s sem job (ou sempre antes de reivindicar periodicamente)
-                if ciclos_sem_job == 0 or ciclos_sem_job % 15 == 0:
-                    retry_on_db_connection_error(
-                        recuperar_jobs_pap_travados,
-                        label="recuperar_jobs_pap_travados",
+                    # A cada ~30s sem job (ou sempre antes de reivindicar periodicamente)
+                    if ciclos_sem_job == 0 or ciclos_sem_job % 15 == 0:
+                        retry_on_db_connection_error(
+                            recuperar_jobs_pap_travados,
+                            label="recuperar_jobs_pap_travados",
+                        )
+
+                    job = retry_on_db_connection_error(
+                        reivindicar_proximo_job,
+                        label="reivindicar_proximo_job",
                     )
+                    if not job:
+                        ciclos_sem_job += 1
+                        # Idle: renova no máximo 1 BO por intervalo (reaproveita holder quente na mesma thread).
+                        try:
+                            from crm_app.pap_session_renewal import tentar_renovacao_no_idle_worker
 
-                job = retry_on_db_connection_error(
-                    reivindicar_proximo_job,
-                    label="reivindicar_proximo_job",
-                )
-                if not job:
-                    ciclos_sem_job += 1
-                    # Idle: renova no máximo 1 BO por intervalo (MFA preventivo).
-                    try:
-                        from crm_app.pap_session_renewal import tentar_renovacao_no_idle_worker
-
-                        if tentar_renovacao_no_idle_worker():
+                            if tentar_renovacao_no_idle_worker(warm_holder=warm_holder):
+                                force_close_db_connections()
+                        except Exception:
+                            logger.exception("[PAP_WORKER] Falha na renovação preventiva de sessão")
                             force_close_db_connections()
-                    except Exception:
-                        logger.exception("[PAP_WORKER] Falha na renovação preventiva de sessão")
-                        force_close_db_connections()
-                    time.sleep(intervalo)
-                    continue
+                        time.sleep(intervalo)
+                        continue
 
-                ciclos_sem_job = 0
-                timeout_seg = _timeout_job_segundos(job.tipo)
-                self.stdout.write(
-                    f"[PAP_WORKER] Job {job.id} tipo={job.tipo} timeout={timeout_seg}s"
-                )
-                travou = self._processar_com_timeout(job, timeout_seg)
-                if travou:
-                    timeouts_seguidos += 1
-                    self.stdout.write(self.style.ERROR(
-                        f"[PAP_WORKER] Job {job.id} excedeu {timeout_seg}s "
-                        f"(timeouts seguidos={timeouts_seguidos})."
-                    ))
-                    force_close_db_connections()
-                    if timeouts_seguidos >= _TIMEOUTS_SEGUIDOS_PARA_RESTART:
-                        # Playwright provavelmente zumbi — Railway reinicia o serviço.
-                        self.stdout.write(self.style.ERROR(
-                            f"[PAP_WORKER] {timeouts_seguidos} timeouts seguidos — "
-                            "encerrando worker para limpar Playwright."
-                        ))
-                        raise SystemExit(1)
-                    # Segue o loop: um MFA sem aprovação não pode esgotar ON_FAILURE.
-                    time.sleep(max(2.0, intervalo))
-                    continue
-
-                timeouts_seguidos = 0
-            except SystemExit:
-                raise
-            except Exception as exc:
-                # Conexão morta no claim/recuperação não deve derrubar o serviço.
-                if is_db_connection_lost(exc):
-                    logger.exception(
-                        "[PAP_WORKER] Conexão DB perdida no loop — reconectando e seguindo"
+                    ciclos_sem_job = 0
+                    timeout_seg = _timeout_job_segundos(job.tipo)
+                    self.stdout.write(
+                        f"[PAP_WORKER] Job {job.id} tipo={job.tipo} timeout={timeout_seg}s"
                     )
+                    travou = self._processar_com_timeout(
+                        job,
+                        timeout_seg,
+                        warm_holder=warm_holder,
+                    )
+                    if travou:
+                        timeouts_seguidos += 1
+                        self.stdout.write(self.style.ERROR(
+                            f"[PAP_WORKER] Job {job.id} excedeu {timeout_seg}s "
+                            f"(timeouts seguidos={timeouts_seguidos})."
+                        ))
+                        force_close_db_connections()
+                        if timeouts_seguidos >= _TIMEOUTS_SEGUIDOS_PARA_RESTART:
+                            # Playwright provavelmente zumbi — Railway reinicia o serviço.
+                            self.stdout.write(self.style.ERROR(
+                                f"[PAP_WORKER] {timeouts_seguidos} timeouts seguidos — "
+                                "encerrando worker para limpar Playwright."
+                            ))
+                            raise SystemExit(1)
+                        # Segue o loop: um MFA sem aprovação não pode esgotar ON_FAILURE.
+                        time.sleep(max(2.0, intervalo))
+                        continue
+
+                    timeouts_seguidos = 0
+                except SystemExit:
+                    raise
+                except Exception as exc:
+                    # Conexão morta no claim/recuperação não deve derrubar o serviço.
+                    if is_db_connection_lost(exc):
+                        logger.exception(
+                            "[PAP_WORKER] Conexão DB perdida no loop — reconectando e seguindo"
+                        )
+                        force_close_db_connections()
+                        time.sleep(max(2.0, intervalo))
+                        continue
+                    logger.exception("[PAP_WORKER] Erro inesperado no loop")
                     force_close_db_connections()
                     time.sleep(max(2.0, intervalo))
-                    continue
-                logger.exception("[PAP_WORKER] Erro inesperado no loop")
-                force_close_db_connections()
-                time.sleep(max(2.0, intervalo))
+        finally:
+            # Shutdown seguro (tini SIGTERM/SIGINT): flush de storage_state e fechamento limpo.
+            if warm_holder is not None:
+                try:
+                    warm_holder.encerrar()
+                except Exception:
+                    logger.exception("[PAP_WORKER] Falha ao encerrar holder quente no shutdown")
+            ativar_holder_thread_atual(None)
 
         self.stdout.write(self.style.SUCCESS("[PAP_WORKER] Encerrado."))
 
-    def _processar_com_timeout(self, job: PapJobFila, timeout_seg: int) -> bool:
-        """
-        Executa o job em thread. Se estourar o timeout, marca erro e retorna True (travou).
-        """
-        resultado: dict = {"done": False, "exc": None}
-
-        def _runner() -> None:
-            try:
-                processar_job(job)
-            except Exception as exc:
-                resultado["exc"] = exc
-                logger.exception("[PAP_WORKER] Exceção no job %s: %s", job.id, exc)
-            finally:
-                resultado["done"] = True
-
-        t = threading.Thread(target=_runner, name=f"pap-job-{job.id}", daemon=True)
-        t.start()
-        t.join(timeout=max(30, timeout_seg))
-
-        if resultado["done"]:
-            return False
-
-        # Timeout: marca job como erro (não reprocessa — provavelmente Playwright zumbi).
+    def _tratar_timeout_job(self, job: PapJobFila, timeout_seg: int) -> None:
+        """Marca job como erro, notifica o usuário e libera locks em CredencialRoboPAP."""
         try:
             def _marcar_timeout() -> None:
                 force_close_db_connections()
@@ -239,4 +240,69 @@ class Command(BaseCommand):
                 job.id,
             )
 
+    def _processar_com_timeout(
+        self,
+        job: PapJobFila,
+        timeout_seg: int,
+        *,
+        warm_holder: Optional[PapWarmSessionHolder] = None,
+    ) -> bool:
+        """
+        Executa o job.
+        - Com `warm_holder` ativo (PAP_WORKER_WARM_CONTEXT_ENABLED=True): executa na
+          mesma OS thread do loop principal (afinidade Playwright Sync API) com
+          watchdog `threading.Timer`.
+        - Sem `warm_holder` (cold-start): executa em thread dedicada com `join(timeout)`.
+        Retorna True se o job estourou o timeout.
+        """
+        if warm_holder is not None and warm_context_enabled():
+            estourou = threading.Event()
+
+            def _watchdog() -> None:
+                estourou.set()
+                logger.error(
+                    "[PAP_WORKER] Watchdog disparado para job %s após %ss (modo warm).",
+                    job.id,
+                    timeout_seg,
+                )
+                self._tratar_timeout_job(job, timeout_seg)
+
+            timer = threading.Timer(max(30, timeout_seg), _watchdog)
+            timer.daemon = True
+            timer.start()
+            try:
+                processar_job(job)
+            except Exception as exc:
+                logger.exception("[PAP_WORKER] Exceção no job %s (modo warm): %s", job.id, exc)
+            finally:
+                timer.cancel()
+
+            if estourou.is_set():
+                try:
+                    warm_holder.reciclar(motivo="timeout_watchdog", salvar_antes=False)
+                except Exception:
+                    pass
+                return True
+            return False
+
+        # Fallback cold-start (PAP_WORKER_WARM_CONTEXT_ENABLED=False)
+        resultado: dict = {"done": False, "exc": None}
+
+        def _runner() -> None:
+            try:
+                processar_job(job)
+            except Exception as exc:
+                resultado["exc"] = exc
+                logger.exception("[PAP_WORKER] Exceção no job %s: %s", job.id, exc)
+            finally:
+                resultado["done"] = True
+
+        t = threading.Thread(target=_runner, name=f"pap-job-{job.id}", daemon=True)
+        t.start()
+        t.join(timeout=max(30, timeout_seg))
+
+        if resultado["done"]:
+            return False
+
+        self._tratar_timeout_job(job, timeout_seg)
         return True

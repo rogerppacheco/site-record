@@ -793,6 +793,14 @@ PAP_WORKER_MODE = config(
     cast=lambda v: str(v).lower() in ('true', '1', 'yes'),
 )
 PAP_WORKER_POLL_SECONDS = config('PAP_WORKER_POLL_SECONDS', default=2, cast=float)
+# BrowserContext quente reutilizável no worker dedicado site-record-pap (mesma OS thread).
+PAP_WORKER_WARM_CONTEXT_ENABLED = config(
+    'PAP_WORKER_WARM_CONTEXT_ENABLED',
+    default=True,
+    cast=lambda v: str(v).lower() not in ('false', '0', 'no'),
+)
+PAP_WORKER_MAX_JOBS_PER_BROWSER = config('PAP_WORKER_MAX_JOBS_PER_BROWSER', default=100, cast=int)
+PAP_WORKER_MAX_BROWSER_AGE_MIN = config('PAP_WORKER_MAX_BROWSER_AGE_MIN', default=360, cast=float)
 # Watchdog da fila: processando sem heartbeat / pendente órfão (minutos).
 PAP_JOB_STALE_PROCESSANDO_MINUTES = config('PAP_JOB_STALE_PROCESSANDO_MINUTES', default=12, cast=int)
 PAP_JOB_STALE_PENDENTE_MINUTES = config('PAP_JOB_STALE_PENDENTE_MINUTES', default=10, cast=int)

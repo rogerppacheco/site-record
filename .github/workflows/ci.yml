@@ -109,6 +109,10 @@ jobs:
             crm_app.tests.test_pap_relogin \
             crm_app.tests.test_pap_senha_expirada \
             crm_app.tests.test_pap_session_renewal \
+            crm_app.tests.test_pap_session_store \
+            crm_app.tests.test_pap_credencial_e_pedido \
+            crm_app.tests.test_pap_afinidade_e_estabilizacao \
+            crm_app.tests.test_pap_worker_warm_session \
             crm_app.tests.test_portal_parceiros_import_utils \
             crm_app.tests.test_qualidade_envio_cobranca \
             crm_app.tests.test_relatorio_esteira_gc_service \
