@@ -54,6 +54,7 @@ jobs:
             usuarios.tests.test_usuario_model \
             crm_app.tests.test_controle_tts_service \
             crm_app.tests.test_f821_regressions \
+            crm_app.tests.test_scheduler_lock \
             crm_app.tests.test_gdp_preco_service \
             crm_app.tests.test_processar_fila_boas_vindas \
             crm_app.tests.test_whatsapp_webhook_token \

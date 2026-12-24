@@ -12,14 +12,22 @@ from apscheduler.triggers.interval import IntervalTrigger
 from django.conf import settings
 from django.core.management import call_command
 import logging
+import os
 import signal
+import time
 from collections.abc import Callable
+from contextlib import contextmanager
 from functools import wraps
 from typing import TypeVar
 
 logger = logging.getLogger(__name__)
 
 _scheduler_instance = None
+_scheduler_lock_conn = None
+SCHEDULER_ADVISORY_LOCK_ID = 73910422  # Lock exclusivo de sessão Postgres (distinto de migrations 73910421)
+SCHEDULER_LOCK_TIMEOUT_SECONDS = 90
+SCHEDULER_LOCK_RETRY_INTERVAL_SECONDS = 5
+
 
 _F = TypeVar("_F", bound=Callable[..., None])
 
@@ -29,10 +37,21 @@ def _wrap_scheduler_job(func: _F) -> _F:
     Garante conexão PostgreSQL válida antes/depois de cada job.
 
     Processos longos (APScheduler) reutilizam conexões stale após timeout do proxy.
+    Também aborta a execução se a conexão dedicada do pg_advisory_lock cair.
     """
     @wraps(func)
     def wrapper(*args, **kwargs) -> None:
         import django.db
+
+        if _scheduler_lock_conn is not None and getattr(_scheduler_lock_conn, "closed", 0) != 0:
+            logger.error(
+                "[SCHEDULER] Conexão dedicada do pg_advisory_lock(%s) foi fechada — "
+                "abortando job %s e solicitando restart limpo.",
+                SCHEDULER_ADVISORY_LOCK_ID,
+                getattr(func, "__name__", str(func)),
+            )
+            os.kill(os.getpid(), signal.SIGTERM)
+            return
 
         django.db.close_old_connections()
         try:
@@ -534,21 +553,158 @@ def start_scheduler(blocking=False):
     return scheduler
 
 
-def run_blocking_scheduler():
+def _resolver_url_lock_scheduler() -> str:
+    """Retorna URL Postgres direta (unpooled) para pg_try_advisory_lock ou '' se indisponível.
+
+    Nunca retorna URL de PgBouncer em transaction pooling, pois advisory locks de sessão
+    não sobrevivem ao multiplex de transações.
+    """
+    unpooled = (os.environ.get("DATABASE_UNPOOLED_URL") or "").strip()
+    if unpooled.startswith(("postgres://", "postgresql://")):
+        return unpooled
+
+    from django.db import connection
+
+    if connection.vendor != "postgresql":
+        return ""
+
+    db_url = (os.environ.get("DATABASE_URL") or "").strip()
+    if not db_url.startswith(("postgres://", "postgresql://")):
+        return ""
+
+    use_pgbouncer = (os.environ.get("USE_PGBOUNCER") or "").strip().lower() in ("1", "true", "yes")
+    if use_pgbouncer or "pgbouncer" in db_url.lower():
+        logger.warning(
+            "[SCHEDULER] DATABASE_UNPOOLED_URL ausente e DATABASE_URL usa PgBouncer; "
+            "pulando pg_try_advisory_lock para evitar lock de sessão em transaction pooling."
+        )
+        return ""
+
+    return db_url
+
+
+@contextmanager
+def scheduler_singleton_lock(
+    lock_id: int = SCHEDULER_ADVISORY_LOCK_ID,
+    *,
+    timeout_seconds: float = SCHEDULER_LOCK_TIMEOUT_SECONDS,
+    retry_interval: float = SCHEDULER_LOCK_RETRY_INTERVAL_SECONDS,
+):
+    """Mantém pg_try_advisory_lock aberto numa conexão Postgres dedicada durante o scheduler.
+
+    Em rolling deploys, tenta adquirir o lock repetidamente até `timeout_seconds` para
+    dar tempo ao container antigo encerrar no SIGTERM e liberar a trava.
+
+    Yields:
+        bool: True se este processo detém o lock (ou se o ambiente não usa Postgres unpooled,
+              como SQLite em testes); False se outra instância mantiver o lock após o timeout.
+    """
+    global _scheduler_lock_conn
+
+    url = _resolver_url_lock_scheduler()
+    if not url:
+        yield True
+        return
+
+    import psycopg2
+
+    conn = psycopg2.connect(
+        url,
+        keepalives=1,
+        keepalives_idle=30,
+        keepalives_interval=10,
+        keepalives_count=5,
+    )
+    conn.autocommit = True
+    acquired = False
+    deadline = time.monotonic() + max(0.0, float(timeout_seconds))
+    attempt = 0
+    try:
+        while True:
+            attempt += 1
+            with conn.cursor() as cur:
+                cur.execute("SELECT pg_try_advisory_lock(%s)", (lock_id,))
+                row = cur.fetchone()
+                acquired = bool(row and row[0])
+            if acquired:
+                break
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                logger.warning(
+                    "[SCHEDULER] Timeout (%.0fs, %d tentativa(s)): outro processo ainda detém "
+                    "pg_advisory_lock(%s) — encerrando com erro para retry controlado.",
+                    timeout_seconds,
+                    attempt,
+                    lock_id,
+                )
+                yield False
+                return
+
+            wait_s = min(max(0.1, float(retry_interval)), remaining)
+            logger.info(
+                "[SCHEDULER] pg_advisory_lock(%s) ocupado (tentativa %d); "
+                "aguardando %.1fs (restam %.0fs) para rolling deploy liberar...",
+                lock_id,
+                attempt,
+                wait_s,
+                remaining,
+            )
+            time.sleep(wait_s)
+
+        _scheduler_lock_conn = conn
+        logger.info(
+            "[SCHEDULER] pg_advisory_lock(%s) adquirido em conexão dedicada (tentativa %d).",
+            lock_id,
+            attempt,
+        )
+        yield True
+    finally:
+        if _scheduler_lock_conn is conn:
+            _scheduler_lock_conn = None
+        if acquired:
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT pg_advisory_unlock(%s)", (lock_id,))
+                logger.info("[SCHEDULER] pg_advisory_lock(%s) liberado.", lock_id)
+            except Exception:
+                logger.warning(
+                    "[SCHEDULER] Falha ao liberar pg_advisory_lock(%s) (será liberado ao fechar conexão).",
+                    lock_id,
+                )
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def run_blocking_scheduler(
+    *,
+    lock_timeout_seconds: float = SCHEDULER_LOCK_TIMEOUT_SECONDS,
+    lock_retry_interval: float = SCHEDULER_LOCK_RETRY_INTERVAL_SECONDS,
+):
     """Processo dedicado (manage.py run_scheduler / serviço Railway scheduler)."""
-    scheduler = create_scheduler(blocking=True)
+    with scheduler_singleton_lock(
+        timeout_seconds=lock_timeout_seconds,
+        retry_interval=lock_retry_interval,
+    ) as acquired:
+        if not acquired:
+            return False
 
-    def _shutdown(signum=None, frame=None):
-        logger.info("[SCHEDULER] Sinal %s — encerrando...", signum)
-        if scheduler.running:
-            scheduler.shutdown(wait=False)
+        scheduler = create_scheduler(blocking=True)
 
-    signal.signal(signal.SIGINT, _shutdown)
-    signal.signal(signal.SIGTERM, _shutdown)
+        def _shutdown(signum=None, frame=None):
+            logger.info("[SCHEDULER] Sinal %s — encerrando...", signum)
+            if scheduler.running:
+                scheduler.shutdown(wait=False)
 
-    logger.info("[SCHEDULER] Processo dedicado iniciado. Ctrl+C ou SIGTERM para parar.")
-    _log_jobs(scheduler)
-    scheduler.start()
+        signal.signal(signal.SIGINT, _shutdown)
+        signal.signal(signal.SIGTERM, _shutdown)
+
+        logger.info("[SCHEDULER] Processo dedicado iniciado. Ctrl+C ou SIGTERM para parar.")
+        _log_jobs(scheduler)
+        scheduler.start()
+        return True
 
 
 # Compatibilidade com código legado que importava init_scheduler / scheduler global
