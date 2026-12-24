@@ -1,5 +1,6 @@
 from pathlib import Path
 import os
+from urllib.parse import urlparse, urlunparse
 from decouple import config
 import dj_database_url
 from datetime import timedelta
@@ -821,15 +822,53 @@ if SENTRY_DSN:
         environment=config('RAILWAY_ENVIRONMENT', default='local'),
     )
 
-CACHES = {
-    'default': {
+def _build_redis_cache_url(redis_url: str, db: int = 1) -> str:
+    """Deriva a URL do cache Redis trocando apenas o DB (padrão /1), preservando credenciais e query string."""
+    raw = (redis_url or '').strip()
+    if not raw:
+        return ''
+    parsed = urlparse(raw)
+    if not parsed.scheme or not parsed.netloc:
+        return raw
+    return urlunparse(parsed._replace(path=f'/{db}'))
+
+
+def _resolve_cache_config(
+    *,
+    redis_url: str = '',
+    cache_url: str = '',
+    timeout: int = 3600,
+) -> dict:
+    """Resolve backend de cache: RedisCache (DB /1) se REDIS_URL/CACHE_URL existir; senão DatabaseCache."""
+    explicit_cache_url = (cache_url or '').strip()
+    location = explicit_cache_url or _build_redis_cache_url(redis_url, db=1)
+    if location:
+        return {
+            'BACKEND': 'django.core.cache.backends.redis.RedisCache',
+            'LOCATION': location,
+            'KEY_PREFIX': 'site-record-cache',
+            'TIMEOUT': timeout,
+            'OPTIONS': {
+                'socket_connect_timeout': 5,
+                'socket_timeout': 5,
+            },
+        }
+    return {
         'BACKEND': 'django.core.cache.backends.db.DatabaseCache',
         'LOCATION': 'django_cache_table',
-        'TIMEOUT': FOLHA_COMISSAO_CACHE_TTL,
+        'TIMEOUT': timeout,
         'OPTIONS': {
             'MAX_ENTRIES': 5000,
         },
-    },
+    }
+
+
+CACHES = {
+    'default': _resolve_cache_config(
+        redis_url=config('REDIS_URL', default=''),
+        cache_url=config('CACHE_URL', default=''),
+        timeout=FOLHA_COMISSAO_CACHE_TTL,
+    ),
 }
 
 LOGGING = {

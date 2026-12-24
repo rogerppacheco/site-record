@@ -12,3 +12,11 @@ DATABASES.pop('unpooled', None)
 
 # Em testes locais (APIClient/TestCase usa HTTP), evita redirecionamento 301 de HTTPS
 SECURE_SSL_REDIRECT = False
+
+# Em testes isolados, evita depender de Redis ou executar FLUSHDB em ambiente real
+CACHES = {
+    'default': {
+        'BACKEND': 'django.core.cache.backends.locmem.LocMemCache',
+        'LOCATION': 'site-record-test-cache',
+    }
+}
