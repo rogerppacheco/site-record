@@ -1,51 +1,48 @@
 #!/bin/sh
 # Migrations exigem sessão dedicada — não usar PgBouncer (modo transaction).
-# Protegido por pg_advisory_lock quando conectado ao Postgres para evitar corrida
-# no boot simultâneo de múltiplos serviços (ex.: site-record + site-record-webhook).
+# Usa pg_advisory_lock(73910421) na MESMA conexão/sessão Postgres que executa o
+# migrate (evita corrida no boot simultâneo de site-record + site-record-webhook).
 set -e
 
 TARGET_URL="${DATABASE_UNPOOLED_URL:-${DATABASE_URL:-}}"
 if [ -n "${DATABASE_UNPOOLED_URL:-}" ]; then
-  echo "[MIGRATE] Usando DATABASE_UNPOOLED_URL (Postgres direto + advisory lock)"
+  echo "[MIGRATE] Usando DATABASE_UNPOOLED_URL (Postgres direto + advisory lock na mesma sessão)"
 else
   echo "[MIGRATE] DATABASE_UNPOOLED_URL ausente — usando DATABASE_URL"
 fi
 
 if [ -n "${TARGET_URL}" ]; then
   DATABASE_URL="${TARGET_URL}" python - "$@" <<'PY'
-import os, subprocess, sys
+import os
+import sys
 
-url = os.environ.get("DATABASE_URL", "")
-args = sys.argv[1:]
-lock_id = 73910421  # lock exclusivo de migrations do site-record
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "gestao_equipes.settings")
 
-conn = None
-if url.startswith(("postgres://", "postgresql://")):
-    try:
-        import psycopg2
-        conn = psycopg2.connect(url)
-        conn.autocommit = True
-        with conn.cursor() as cur:
-            cur.execute("SELECT pg_advisory_lock(%s)", (lock_id,))
-        print("[MIGRATE] pg_advisory_lock adquirido", flush=True)
-    except Exception as exc:
-        print(f"[MIGRATE] aviso advisory_lock indisponivel ({exc.__class__.__name__}), prosseguindo...", flush=True)
-        conn = None
+import django
+django.setup()
 
+from django.core.management import call_command
+from django.db import connection
+
+LOCK_ID = 73910421
+locked = False
 try:
-    rc = subprocess.call([sys.executable, "manage.py", "migrate", *args])
-    sys.exit(rc)
+    if connection.vendor == "postgresql":
+        connection.ensure_connection()
+        with connection.cursor() as cur:
+            cur.execute("SELECT pg_advisory_lock(%s)", [LOCK_ID])
+        locked = True
+        print("[MIGRATE] pg_advisory_lock adquirido na mesma sessão Postgres", flush=True)
+    call_command("migrate", *sys.argv[1:])
 finally:
-    if conn is not None:
+    if locked:
         try:
-            with conn.cursor() as cur:
-                cur.execute("SELECT pg_advisory_unlock(%s)", (lock_id,))
+            with connection.cursor() as cur:
+                cur.execute("SELECT pg_advisory_unlock(%s)", [LOCK_ID])
+            print("[MIGRATE] pg_advisory_unlock liberado", flush=True)
         except Exception:
             pass
-        try:
-            conn.close()
-        except Exception:
-            pass
+    connection.close()
 PY
 else
   python manage.py migrate "$@"
