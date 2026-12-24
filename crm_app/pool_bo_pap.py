@@ -178,6 +178,43 @@ def _msg_nenhum_bo_para_automacao(tipo_automacao: str) -> str:
     )
 
 
+def _chave_afinidade_bo(bo_usuario) -> tuple:
+    """Ordenação determinística que prioriza o login mais quente/saudável (sem rotação aleatória)."""
+    from django.core.cache import cache
+
+    from crm_app import pap_session_store
+
+    mat = (getattr(bo_usuario, "matricula", "") or "").strip().upper()
+    has_pap_auth = False
+    cache_updated_at = 0.0
+    renewed_ts = 0.0
+
+    if mat:
+        try:
+            meta = pap_session_store.obter_metadados_sessao_cache(mat)
+            if meta:
+                has_pap_auth = bool(meta.get("has_pap_auth"))
+                cache_updated_at = float(meta.get("updated_at") or 0.0)
+        except Exception:
+            pass
+        try:
+            bruto_ren = cache.get(f"pap_session_renewed_at:{mat}")
+            if bruto_ren:
+                renewed_ts = float(bruto_ren)
+        except Exception:
+            pass
+
+    frescor_cache = max(renewed_ts, cache_updated_at)
+    ultimo_uso = getattr(bo_usuario, "ultimo_uso", None)
+    ultimo_uso_ts = ultimo_uso.timestamp() if ultimo_uso else 0.0
+    return (
+        0 if has_pap_auth else 1,
+        -frescor_cache,
+        -ultimo_uso_ts,
+        int(getattr(bo_usuario, "id", 0) or 0),
+    )
+
+
 def obter_login_bo(
     vendedor_telefone: str,
     sessao_whatsapp_id: Optional[int] = None,
@@ -186,7 +223,7 @@ def obter_login_bo(
 ):
     """
     Obtém um login BackOffice (Robô) disponível para uso na automação PAP.
-    Usa seleção randômica entre os robôs livres.
+    Usa afinidade determinística pelo login mais recentemente autenticado/renovado.
     """
     from usuarios.models import CredencialRoboPAP
 
@@ -210,9 +247,9 @@ def obter_login_bo(
         return (None, MSG_TODOS_ACESSOS_EM_USO)
 
     if contador_uso_por_bo:
-        bo_list.sort(key=lambda b: contador_uso_por_bo.get(b.id, 0))
+        bo_list.sort(key=lambda b: (contador_uso_por_bo.get(b.id, 0), _chave_afinidade_bo(b)))
     else:
-        random.shuffle(bo_list)
+        bo_list.sort(key=_chave_afinidade_bo)
 
     for bo_usuario in bo_list:
         try:

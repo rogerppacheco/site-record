@@ -875,6 +875,7 @@ class PAPNioAutomation:
                     self.page.wait_for_load_state("load", timeout=8000)
                 except Exception:
                     pass
+                self._aguardar_estabilizacao_pos_goto_fast(max_ms=1500)
             else:
                 try:
                     self.page.wait_for_load_state("networkidle", timeout=8000)
@@ -883,7 +884,7 @@ class PAPNioAutomation:
                         self.page.wait_for_load_state("load", timeout=20000)
                     except Exception:
                         pass
-            self.page.wait_for_timeout(400 if self.optimize_for_credit else 2500)
+                self.page.wait_for_timeout(2500)
 
             # Verificar se precisa fazer login (URL ou formulário de login visível).
             # Retry se a página navegou e o contexto anterior foi destruído.
@@ -2179,6 +2180,75 @@ class PAPNioAutomation:
         
         return False, "Falha no login após múltiplas tentativas."
 
+    def _aguardar_estabilizacao_pos_goto_fast(self, max_ms: int = 1500, step_ms: int = 250) -> None:
+        """Em modo fast, dá janela breve para redirects SSO/SPA concluírem antes de julgar sessão expirada."""
+        if not self.page:
+            return
+        restante = max(0, int(max_ms))
+        passo = max(100, int(step_ms))
+        # Pequena espera inicial para o SPA hidratar após load
+        try:
+            self.page.wait_for_timeout(min(400, restante))
+        except Exception:
+            return
+        restante -= min(400, restante)
+
+        while restante > 0:
+            try:
+                url = (self.page.url or "").strip().lower()
+            except Exception:
+                url = ""
+            # Já pousou autenticado no PAP fora de /login e fora de rotas transitórias de auth
+            if (
+                "pap.niointernet.com.br" in url
+                and not self._esta_no_idp_vtal(url=url)
+                and "/callback" not in url
+                and "/auth" not in url
+                and not ("/login" in url and "administrativo" not in url)
+            ):
+                return
+            # Em tela de login com formulário já renderizado (não é redirect transitório), não esperar mais
+            if self._esta_no_idp_vtal(url=url):
+                try:
+                    if (
+                        self.page.query_selector('#inputMatricula')
+                        or self.page.query_selector('#passwordInput')
+                        or self.page.query_selector('input[type="password"]')
+                        or self.page.query_selector('input[name="loginfmt"]')
+                    ):
+                        return
+                except Exception:
+                    pass
+            try:
+                espera = min(passo, restante)
+                self.page.wait_for_timeout(espera)
+            except Exception:
+                return
+            restante -= espera
+
+    def _deve_invalidar_storage_no_fechamento(self) -> bool:
+        """True somente com evidência explícita de queda/expiração de sessão (nunca por erro transitório)."""
+        if not self.page:
+            return False
+        try:
+            if hasattr(self.page, "is_closed") and self.page.is_closed():
+                return False
+            url = (self.page.url or "").strip().lower()
+        except Exception:
+            return False
+        if not url or url == "about:blank" or url.startswith("chrome-error://"):
+            return False
+        if self._esta_no_idp_vtal(url=url):
+            return True
+        if "pap.niointernet.com.br" in url and "/login" in url and "administrativo" not in url:
+            return True
+        try:
+            if self._sessao_expirada_detectada():
+                return True
+        except Exception:
+            return False
+        return False
+
     def _sessao_pap_autenticada(self) -> bool:
         """True somente se a URL atual for o PAP autenticado (não o IdP V.tal)."""
         if not self.page:
@@ -2517,7 +2587,10 @@ class PAPNioAutomation:
                     self.page.wait_for_load_state("load", timeout=5000 if self.optimize_for_credit else 8000)
                 except Exception:
                     pass
-                self.page.wait_for_timeout(400 if self.optimize_for_credit else 800)
+                if self.optimize_for_credit:
+                    self._aguardar_estabilizacao_pos_goto_fast(max_ms=1500)
+                else:
+                    self.page.wait_for_timeout(800)
                 if (
                     self._esta_no_idp_vtal()
                     or self._sessao_expirada_detectada()
@@ -10493,10 +10566,15 @@ class PAPNioAutomation:
                         )
                     except Exception as e:
                         logger.debug("[PAP] Salvar storage no fechamento: %s", e)
-                else:
-                    # A sessão do PAP caiu. O cookie persistente da Microsoft fica,
-                    # para o próximo login não pedir o Authenticator de novo.
+                elif self._deve_invalidar_storage_no_fechamento():
+                    # A sessão do PAP caiu explicitamente (IdP / tela de login / modal expirada).
+                    # Mantém apenas cookies persistentes da Microsoft no disco local.
                     self._invalidar_storage_state(preservar_microsoft=True)
+                else:
+                    logger.info(
+                        "[PAP] Fechamento com estado transitório — mantendo storage_state intacto (%s).",
+                        os.path.basename(self.storage_state_path) if self.storage_state_path else "-",
+                    )
 
             if self.page:
                 self.page.close()
