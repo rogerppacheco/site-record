@@ -70,5 +70,58 @@ jobs:
             crm_app.tests.test_plano_comissao_diferenciada \
             crm_app.tests.test_valor_adiantamento_comissao \
             crm_app.tests.test_listar_valores_manuais_vendedor \
+            crm_app.tests.test_analise_credito_historico_assertiva \
+            crm_app.tests.test_assertiva_localize_service \
+            crm_app.tests.test_auditoria_export_excel \
+            crm_app.tests.test_auditoria_sync_vendas_pap \
+            crm_app.tests.test_automacao_performance \
+            crm_app.tests.test_churn_debito_nio_classificacao \
+            crm_app.tests.test_comunicado_service \
+            crm_app.tests.test_controle_tt_credito_sequencial \
+            crm_app.tests.test_credito_contato_repo \
+            crm_app.tests.test_credito_pap_service \
+            crm_app.tests.test_dfv_powerbi \
+            crm_app.tests.test_escopo_operadora \
+            crm_app.tests.test_esteira_eventos \
+            crm_app.tests.test_esteira_login_microsoft \
+            crm_app.tests.test_esteira_pendencia_cliente_msg \
+            crm_app.tests.test_esteira_posso_antecipar \
+            crm_app.tests.test_esteira_posso_reagendar \
+            crm_app.tests.test_esteira_reagendar_cliente \
+            crm_app.tests.test_esteira_tipo_pendencia \
+            crm_app.tests.test_funil_acesso_perfil \
+            crm_app.tests.test_funil_historico_pap_pedidos \
+            crm_app.tests.test_funil_tratamento \
+            crm_app.tests.test_historico_pap \
+            crm_app.tests.test_historico_pap_token \
+            crm_app.tests.test_importacao_churn_datas \
+            crm_app.tests.test_importacao_churn_view \
+            crm_app.tests.test_is_somente_leitura \
+            crm_app.tests.test_legado_pap_osab \
+            crm_app.tests.test_link_pagamento_pap \
+            crm_app.tests.test_mailing_import \
+            crm_app.tests.test_nio_match_service \
+            crm_app.tests.test_osab_janela_cobertura \
+            crm_app.tests.test_pap_etapa4_dialogo \
+            crm_app.tests.test_pap_login_microsoft \
+            crm_app.tests.test_pap_modal_bloqueante \
+            crm_app.tests.test_pap_operadora_guard \
+            crm_app.tests.test_pap_relogin \
+            crm_app.tests.test_pap_senha_expirada \
+            crm_app.tests.test_pap_session_renewal \
+            crm_app.tests.test_portal_parceiros_import_utils \
+            crm_app.tests.test_qualidade_envio_cobranca \
+            crm_app.tests.test_relatorio_esteira_gc_service \
+            crm_app.tests.test_relatorio_pendencia_cliente_service \
+            crm_app.tests.test_repescagem_bio_service \
+            crm_app.tests.test_resolver_plano_pap \
+            crm_app.tests.test_run_pap_worker \
+            crm_app.tests.test_sonax_voice_service \
+            crm_app.tests.test_teams_notification_service \
+            crm_app.tests.test_validacao_os \
+            crm_app.tests.test_whatsapp_canal_cliente \
+            crm_app.tests.test_whatsapp_canal_funil \
+            crm_app.tests.test_whatsapp_delivery_callback \
+            crm_app.tests.test_whatsapp_eligibility \
             --settings=gestao_equipes.settings_test \
             --verbosity=2
