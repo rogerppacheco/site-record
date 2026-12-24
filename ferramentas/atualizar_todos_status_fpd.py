@@ -47,12 +47,12 @@ for contrato in contratos:
     else:
         ja_corretos += 1
 
-print(f'\n{'='*60}')
+print(f"\n{'='*60}")
 print(f'RESUMO:')
 print(f'  ✓ Contratos já corretos: {ja_corretos}')
 print(f'  ↻ Contratos atualizados: {atualizados}')
 print(f'  ⚠ Sem faturas: {sem_faturas}')
-print(f'{'='*60}')
+print(f"{'='*60}")
 
 # Verificação final
 print(f'\nVerificação final:')

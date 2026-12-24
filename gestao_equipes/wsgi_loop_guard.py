@@ -79,6 +79,17 @@ def _executar_wsgi_em_thread_limpa(
             resultado["body"] = body
         except BaseException as exc:  # noqa: BLE001 - repassado à thread HTTP
             erro[0] = exc
+        finally:
+            try:
+                from django.db import close_old_connections, connections
+
+                close_old_connections()
+                connections.close_all()
+            except Exception:
+                logger.debug(
+                    "Falha ao fechar conexões de banco na thread limpa WSGI",
+                    exc_info=True,
+                )
 
     thread = threading.Thread(target=alvo, name="wsgi-sync-clean", daemon=True)
     thread.start()

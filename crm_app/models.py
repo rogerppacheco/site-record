@@ -4555,44 +4555,6 @@ class GdpPrecoMunicipioQuerySet(models.QuerySet):
         return qs
 
 
-class GdpPrecoMunicipioQuerySet(models.QuerySet):
-    """Consultas eficientes para preços GDP vigentes."""
-
-    def da_importacao_vigente(self) -> "GdpPrecoMunicipioQuerySet":
-        from crm_app.services.gdp_preco_service import get_log_vigente_id
-
-        log_id = get_log_vigente_id()
-        if not log_id:
-            return self.none()
-        return self.filter(log_importacao_id=log_id)
-
-    def ofertas_principais(self) -> "GdpPrecoMunicipioQuerySet":
-        """Oferta índice 0 (principal) por velocidade — evita duplicatas 1000Mbps."""
-        return self.filter(indice_oferta=0)
-
-    def para_municipio(
-        self,
-        *,
-        cidade: str = "",
-        uf: str = "",
-        cod_ibge: str = "",
-    ) -> "GdpPrecoMunicipioQuerySet":
-        from crm_app.services.gdp_preco_service import normalizar_municipio
-
-        qs = self
-        if cod_ibge:
-            por_ibge = qs.filter(cod_ibge=str(cod_ibge).strip())
-            if por_ibge.exists():
-                return por_ibge
-        municipio_norm = normalizar_municipio(cidade)
-        if not municipio_norm:
-            return qs.none()
-        qs = qs.filter(municipio_normalizado=municipio_norm)
-        uf_norm = (uf or "").strip().upper()
-        if uf_norm:
-            qs = qs.filter(uf=uf_norm)
-        return qs
-
 class GdpPrecoMunicipioManager(models.Manager):
     def get_queryset(self) -> GdpPrecoMunicipioQuerySet:
         return GdpPrecoMunicipioQuerySet(self.model, using=self._db)
@@ -6739,14 +6701,3 @@ class FunilDisparoLote(models.Model):
 
     def __str__(self) -> str:
         return f'Lote #{self.pk} {self.aba} {self.modo} ({self.status})'
-
-
-class GdpPrecoMunicipioManager(models.Manager):
-    def get_queryset(self) -> GdpPrecoMunicipioQuerySet:
-        return GdpPrecoMunicipioQuerySet(self.model, using=self._db)
-
-    def da_importacao_vigente(self) -> GdpPrecoMunicipioQuerySet:
-        return self.get_queryset().da_importacao_vigente()
-
-    def para_municipio(self, **kwargs) -> GdpPrecoMunicipioQuerySet:
-        return self.get_queryset().da_importacao_vigente().para_municipio(**kwargs)
