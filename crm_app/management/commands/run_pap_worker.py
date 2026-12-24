@@ -207,6 +207,7 @@ class Command(BaseCommand):
         try:
             from crm_app.models import PapBoEmUso
             from crm_app.pool_bo_pap import limpar_sessoes_expiradas
+            from usuarios.models import CredencialRoboPAP
 
             telefone = str(
                 (job.payload or {}).get("telefone") or job.telefone or ""
@@ -217,10 +218,20 @@ class Command(BaseCommand):
                 ).delete()
                 if deletados:
                     logger.info(
-                        "[PAP_WORKER] BO liberado após timeout do job %s telefone=%s",
+                        "[PAP_WORKER] BO legado liberado após timeout do job %s telefone=%s",
                         job.id,
                         telefone,
                     )
+            liberados_robo = CredencialRoboPAP.objects.filter(
+                funcao="WHATSAPP_BOT",
+                em_uso=True,
+            ).update(em_uso=False)
+            if liberados_robo:
+                logger.info(
+                    "[PAP_WORKER] CredencialRoboPAP (WHATSAPP_BOT) liberada após timeout do job %s (count=%s)",
+                    job.id,
+                    liberados_robo,
+                )
             limpar_sessoes_expiradas()
         except Exception:
             logger.exception(

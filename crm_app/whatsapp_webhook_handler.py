@@ -720,6 +720,15 @@ def _primeiro_nome_usuario(usuario) -> str:
     return base.split()[0]
 
 
+def _obter_credencial_bo_por_id(bo_id):
+    """Resolve `bo_usuario_id` na tabela CredencialRoboPAP (contas de serviço PAP)."""
+    from usuarios.models import CredencialRoboPAP
+
+    if not bo_id:
+        return None
+    return CredencialRoboPAP.objects.filter(id=bo_id).first()
+
+
 def _verificar_limites_credito(usuario) -> tuple:
     """
     Verifica limites de análise de crédito.
@@ -1762,9 +1771,19 @@ def _executar_consulta_pedido_background(telefone: str, usuario_id: int, cpf: st
             )
         except Exception:
             pass
+    bo_liberado = False
+
+    def _liberar_bo_uma_vez():
+        nonlocal bo_liberado
+        if bo_liberado:
+            return
+        bo_liberado = True
+        liberar_bo(bo_usuario.id, telefone)
+
     try:
         headless = getattr(settings, 'PAP_HEADLESS', True)
         capture_screenshots = getattr(settings, 'PAP_CAPTURE_SCREENSHOTS', False)
+        from crm_app.services_pap_nio import PAP_CONSULTA_OS_URL
         automacao = PAPNioAutomation(
             matricula_pap=bo_usuario.matricula_pap,
             senha_pap=bo_usuario.senha_pap,
@@ -1772,7 +1791,26 @@ def _executar_consulta_pedido_background(telefone: str, usuario_id: int, cpf: st
             headless=headless,
             capture_screenshots=capture_screenshots,
             telefone_aviso_mfa=telefone,
+            url_pos_login=PAP_CONSULTA_OS_URL,
         )
+        sucesso_login, msg_login = automacao.iniciar_sessao()
+        if not sucesso_login:
+            tempo_decorrido = round(time.time() - tempo_inicio, 1)
+
+            def _falha_login():
+                import django.db
+                django.db.close_old_connections()
+                _liberar_bo_uma_vez()
+                _marcar_hist(False, msg_login)
+                _resetar_sessao_pedido(telefone)
+                WhatsAppService().enviar_mensagem_texto(
+                    telefone,
+                    f"❌ {msg_login}\n\nDigite *PEDIDO* para tentar novamente.\n\n⏱ _{tempo_decorrido}s_",
+                )
+
+            _run_django_sync(_falha_login)
+            return
+
         os_prioridade_crm = set()
 
         def _carregar_os_prioridade_pedido():
@@ -1787,11 +1825,12 @@ def _executar_consulta_pedido_background(telefone: str, usuario_id: int, cpf: st
         )
         tempo_decorrido = round(time.time() - tempo_inicio, 1)
         automacao._fechar_sessao()
+        automacao = None
 
         def _finalizar():
             import django.db
             django.db.close_old_connections()
-            liberar_bo(bo_usuario.id, telefone)
+            _liberar_bo_uma_vez()
             _marcar_hist(sucesso, msg)
             _resetar_sessao_pedido(telefone)
             whatsapp = WhatsAppService()
@@ -1847,10 +1886,11 @@ def _executar_consulta_pedido_background(telefone: str, usuario_id: int, cpf: st
                 automacao._fechar_sessao()
             except Exception:
                 pass
+            automacao = None
 
         def _erro_cleanup():
             try:
-                liberar_bo(bo_usuario.id, telefone)
+                _liberar_bo_uma_vez()
             except Exception:
                 pass
             _marcar_hist(False, err_msg)
@@ -1862,6 +1902,17 @@ def _executar_consulta_pedido_background(telefone: str, usuario_id: int, cpf: st
             WhatsAppService().enviar_mensagem_texto(telefone, msg_erro)
 
         _run_django_sync(_erro_cleanup)
+    finally:
+        if automacao:
+            try:
+                automacao._fechar_sessao()
+            except Exception:
+                pass
+        if not bo_liberado:
+            try:
+                _run_django_sync(_liberar_bo_uma_vez)
+            except Exception:
+                pass
 
 
 def _executar_consulta_status_online_background(
@@ -3193,7 +3244,7 @@ def _encerrar_automacao_pap(sessao_id: int, bo_usuario_id, telefone: str):
             pass
     if bo_usuario_id:
         try:
-            bo_usuario = Usuario.objects.filter(id=bo_usuario_id).first()
+            bo_usuario = _obter_credencial_bo_por_id(bo_usuario_id)
             if bo_usuario:
                 atualizar_historico_consulta_pap_resultado(
                     vendedor_telefone=telefone,
@@ -4366,7 +4417,13 @@ def _processar_etapa_venda(telefone: str, mensagem: str, sessao, etapa: str, web
                         sess.save()
                         WhatsAppService().enviar_mensagem_texto(telefone, "❌ Sessão inválida. Digite *VENDER* para iniciar novamente.")
                         return
-                    bo = Usuario.objects.get(id=bo_id)
+                    bo = _obter_credencial_bo_por_id(bo_id)
+                    if not bo:
+                        sess.etapa = 'inicial'
+                        sess.dados_temp = {}
+                        sess.save()
+                        WhatsAppService().enviar_mensagem_texto(telefone, "❌ Credencial PAP não encontrada. Digite *VENDER* para iniciar novamente.")
+                        return
                     vendedor_matricula = dados_t.get('matricula_pap')
                     headless = getattr(settings, 'PAP_HEADLESS', True)
                     capture_screenshots = getattr(settings, 'PAP_CAPTURE_SCREENSHOTS', False)
@@ -4648,7 +4705,18 @@ def _processar_etapa_venda(telefone: str, mensagem: str, sessao, etapa: str, web
                 _executar_ops_django_sync(_sessao_invalida)
                 return
             try:
-                bo = Usuario.objects.get(id=bo_id)
+                bo = _obter_credencial_bo_por_id(bo_id)
+                if not bo:
+                    def _credencial_invalida():
+                        sessao.etapa = 'inicial'
+                        sessao.dados_temp = {}
+                        sessao.save()
+                        WhatsAppService().enviar_mensagem_texto(
+                            telefone,
+                            "❌ Credencial PAP não encontrada. Digite *VENDER* para iniciar novamente.",
+                        )
+                    _executar_ops_django_sync(_credencial_invalida)
+                    return
                 vendedor_matricula = dados.get('matricula_pap')
                 from django.conf import settings
                 headless = getattr(settings, 'PAP_HEADLESS', True)
@@ -5701,7 +5769,12 @@ def _executar_venda_pap(telefone: str, sessao, dados: dict) -> str:
         sessao.dados_temp = dados
         sessao.save(update_fields=["dados_temp"])
         vendedor_nome = vendedor.get_full_name() or vendedor.username
-        bo_usuario = Usuario.objects.get(id=bo_usuario_id)
+        bo_usuario = _obter_credencial_bo_por_id(bo_usuario_id)
+        if not bo_usuario:
+            sessao.etapa = 'inicial'
+            sessao.dados_temp = {}
+            sessao.save()
+            return "❌ *ERRO*\n\nCredencial PAP não encontrada."
         bo_matricula = bo_usuario.matricula_pap
         bo_senha = bo_usuario.senha_pap
     except Usuario.DoesNotExist:
@@ -6198,7 +6271,7 @@ def _executar_venda_pap_background(
         except Exception as e:
             logger.error(f"[VENDA PAP] Erro ao enviar resultado: {e}")
 
-    bo_usuario_hist = Usuario.objects.filter(id=bo_usuario_id).first()
+    bo_usuario_hist = _obter_credencial_bo_por_id(bo_usuario_id)
     _hist_fechado = {'done': False}
 
     def _marcar_hist(sucesso: bool, mensagem: str = ""):
