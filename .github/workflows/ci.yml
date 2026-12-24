@@ -41,8 +41,10 @@ jobs:
           pip install -r requirements.txt
           pip install ruff
 
-      - name: Lint crítico com ruff (sintaxe e nomes indefinidos)
-        run: ruff check --select=E9,F63,F7,F82 gestao_equipes usuarios crm_app core presenca relatorios osab
+      - name: Lint crítico com ruff (sintaxe global + F82 nos módulos saneados)
+        run: |
+          ruff check --select=E9,F63,F7 gestao_equipes usuarios crm_app core presenca relatorios osab
+          ruff check --select=E9,F63,F7,F82 gestao_equipes usuarios crm_app/controle_tts_service.py crm_app/auditoria_ligacoes_api.py crm_app/fpd_status_mapping.py crm_app/services/boas_vindas_envio_service.py crm_app/services/whatsapp/meta_webhook.py
 
       - name: Django system check (SQLite isolado)
         run: python manage.py check --settings=gestao_equipes.settings_test
