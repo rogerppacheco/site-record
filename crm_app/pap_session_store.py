@@ -1,8 +1,9 @@
 """Persistência de sessões PAP entre serviços (esteira vs worker WhatsApp).
 
 Railway não permite o mesmo volume em dois serviços. Por isso o storage_state
-fica no volume local de cada um e também no cache Django (tabela compartilhada
-via Postgres), para o bot achar a sessão que a esteira gravou e vice-versa.
+fica no volume local de cada um e também no cache compartilhado (Redis/DB),
+usando envelope com `updated_at` e `has_pap_auth` para que o estado mais
+recente e íntegro vença sempre e sessões degradadas nunca envenenem o cache.
 """
 
 from __future__ import annotations
@@ -12,7 +13,8 @@ import json
 import logging
 import os
 import shutil
-from typing import Callable, Iterable, List, Optional, Tuple, TypeVar
+import time
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, TypeVar
 
 from django.conf import settings
 from django.core.cache import cache
@@ -26,6 +28,8 @@ _T = TypeVar("_T")
 _CACHE_PREFIX = "pap_session_state:"
 # Cookie Microsoft costuma durar dias/semanas; 14 dias cobre MFA raro.
 _CACHE_TTL_DEFAULT = 60 * 60 * 24 * 14
+_PAP_AUTH_DOMAIN = "pap.niointernet.com.br"
+_FRESHNESS_MARGIN_SECONDS = 1.0
 
 
 def _ttl_cache() -> int:
@@ -76,6 +80,35 @@ def _chave_cache(matricula: str) -> str:
     return f"{_CACHE_PREFIX}{(matricula or '').strip().upper()}"
 
 
+def _storage_tem_auth_pap(state: Optional[dict]) -> bool:
+    """True se o storage_state contiver cookies ou localStorage de pap.niointernet.com.br."""
+    if not isinstance(state, dict):
+        return False
+
+    for cookie in state.get("cookies") or []:
+        if not isinstance(cookie, dict):
+            continue
+        dominio = str(cookie.get("domain") or "").lower()
+        valor = str(cookie.get("value") or "")
+        if _PAP_AUTH_DOMAIN in dominio and valor:
+            return True
+
+    for origem in state.get("origins") or []:
+        if not isinstance(origem, dict):
+            continue
+        origin_url = str(origem.get("origin") or "").lower()
+        if _PAP_AUTH_DOMAIN not in origin_url:
+            continue
+        local_storage = origem.get("localStorage") or []
+        if isinstance(local_storage, list) and len(local_storage) > 0:
+            return True
+
+    return False
+
+
+storage_tem_auth_pap = _storage_tem_auth_pap
+
+
 def garantir_diretorios() -> None:
     for pasta in todos_diretorios():
         try:
@@ -95,14 +128,19 @@ def _ler_json(caminho: str) -> Optional[dict]:
         return None
 
 
-def _gravar_json(caminho: str, dados: dict) -> bool:
+def _gravar_json(caminho: str, dados: dict, *, mtime: Optional[float] = None) -> bool:
     pasta = os.path.dirname(caminho)
     try:
         os.makedirs(pasta, exist_ok=True)
-        temporario = caminho + ".tmp"
+        temporario = f"{caminho}.{os.getpid()}.tmp"
         with open(temporario, "w", encoding="utf-8") as arquivo:
             json.dump(dados, arquivo)
         os.replace(temporario, caminho)
+        if mtime and mtime > 0:
+            try:
+                os.utime(caminho, (mtime, mtime))
+            except OSError:
+                pass
         return True
     except OSError as exc:
         logger.warning(
@@ -133,7 +171,42 @@ def _cache_em_thread_sync(fn: Callable[[], _T]) -> _T:
             return pool.submit(_runner).result(timeout=20)
 
 
-def _ler_cache(matricula: str) -> Optional[dict]:
+def _normalizar_envelope_cache(bruto: Any) -> Optional[Dict[str, Any]]:
+    """Converte payload do Redis (envelope novo ou dict legado) em formato padronizado."""
+    if isinstance(bruto, str) and bruto.strip():
+        try:
+            bruto = json.loads(bruto)
+        except ValueError:
+            return None
+    if not isinstance(bruto, dict):
+        return None
+
+    # Formato novo: {"updated_at": float, "has_pap_auth": bool, "state": {...}}
+    if isinstance(bruto.get("state"), dict) and "updated_at" in bruto:
+        state = bruto["state"]
+        try:
+            updated_at = float(bruto.get("updated_at") or 0.0)
+        except (TypeError, ValueError):
+            updated_at = 0.0
+        has_auth = bool(bruto.get("has_pap_auth")) if "has_pap_auth" in bruto else _storage_tem_auth_pap(state)
+        return {
+            "updated_at": updated_at,
+            "has_pap_auth": has_auth,
+            "state": state,
+        }
+
+    # Formato legado: dict puro de storage_state (sem chave "state").
+    if "cookies" in bruto or "origins" in bruto:
+        return {
+            "updated_at": 0.0,
+            "has_pap_auth": _storage_tem_auth_pap(bruto),
+            "state": bruto,
+        }
+
+    return None
+
+
+def _ler_envelope_cache(matricula: str) -> Optional[Dict[str, Any]]:
     chave = _chave_cache(matricula)
 
     def _get():
@@ -144,23 +217,57 @@ def _ler_cache(matricula: str) -> Optional[dict]:
     except Exception as exc:
         logger.warning("[PAP] Cache de sessão indisponível na leitura: %s", type(exc).__name__)
         return None
-    if isinstance(bruto, dict):
-        return bruto
-    if isinstance(bruto, str) and bruto.strip():
-        try:
-            dados = json.loads(bruto)
-            return dados if isinstance(dados, dict) else None
-        except ValueError:
-            return None
-    return None
+    return _normalizar_envelope_cache(bruto)
 
 
-def _gravar_cache(matricula: str, dados: dict) -> bool:
+def _ler_cache(matricula: str) -> Optional[dict]:
+    env = _ler_envelope_cache(matricula)
+    return env["state"] if env else None
+
+
+def obter_metadados_sessao_cache(matricula: str) -> Optional[Dict[str, Any]]:
+    """Retorna apenas metadados (`updated_at`, `has_pap_auth`) sem expor cookies."""
+    tt = (matricula or "").strip()
+    if not tt:
+        return None
+    env = _ler_envelope_cache(tt)
+    if not env:
+        return None
+    return {
+        "updated_at": float(env.get("updated_at") or 0.0),
+        "has_pap_auth": bool(env.get("has_pap_auth")),
+    }
+
+
+def _gravar_cache(
+    matricula: str,
+    dados: dict,
+    *,
+    updated_at: Optional[float] = None,
+) -> bool:
     chave = _chave_cache(matricula)
     ttl = _ttl_cache()
+    has_pap_auth = _storage_tem_auth_pap(dados)
+
+    # Proteção anti-degradação: nunca sobrescrever sessão PAP íntegra no Redis com estado sem auth PAP.
+    if not has_pap_auth:
+        existente = _ler_envelope_cache(matricula)
+        if existente and existente.get("has_pap_auth"):
+            logger.warning(
+                "[PAP] Gravação degradada (sem auth PAP) bloqueada no cache para %s — mantendo sessão saudável.",
+                (matricula or "").strip().upper(),
+            )
+            return False
+
+    ts = float(updated_at if updated_at is not None else time.time())
+    envelope = {
+        "updated_at": ts,
+        "has_pap_auth": has_pap_auth,
+        "state": dados,
+    }
 
     def _set():
-        cache.set(chave, dados, timeout=ttl)
+        cache.set(chave, envelope, timeout=ttl)
         return True
 
     try:
@@ -183,39 +290,101 @@ def _apagar_cache(matricula: str) -> None:
         logger.warning("[PAP] Falha ao limpar cache de sessão: %s", type(exc).__name__)
 
 
-def localizar_sessao(matricula: str) -> Tuple[Optional[str], str]:
-    """Retorna (caminho_ou_None, origem) — origem: local|fallback|cache|nenhuma."""
+def _deve_preferir_cache(
+    *,
+    local_dados: Optional[dict],
+    local_mtime: float,
+    env_cache: Optional[Dict[str, Any]],
+) -> bool:
+    """Decide se o estado do Redis deve substituir o arquivo local."""
+    if not env_cache or not isinstance(env_cache.get("state"), dict):
+        return False
+    if local_dados is None:
+        return True
+
+    local_auth = _storage_tem_auth_pap(local_dados)
+    cache_auth = bool(env_cache.get("has_pap_auth"))
+
+    # (b) Local degradado (ex.: 1,6 KB só Microsoft) e Redis com sessão PAP íntegra.
+    if not local_auth and cache_auth:
+        return True
+    # Local íntegro nunca deve ser regredido por cache degradado.
+    if local_auth and not cache_auth:
+        return False
+
+    # (c) Mesmo status de auth: vence Redis estritamente mais novo (+1s de margem).
+    cache_ts = float(env_cache.get("updated_at") or 0.0)
+    return cache_ts > (local_mtime + _FRESHNESS_MARGIN_SECONDS)
+
+
+def _mtime_seguro(caminho: str) -> float:
+    try:
+        return float(os.path.getmtime(caminho))
+    except OSError:
+        return 0.0
+
+
+def localizar_sessao_com_metadados(matricula: str) -> Tuple[Optional[str], str, float]:
+    """Retorna (caminho_ou_None, origem, updated_at) — origem: local|fallback|cache|nenhuma."""
     tt = (matricula or "").strip()
     if not tt:
-        return None, "nenhuma"
+        return None, "nenhuma", 0.0
 
     primario = caminho_sessao(tt)
-    if os.path.isfile(primario):
-        return primario, "local"
+    local_dados = _ler_json(primario) if os.path.isfile(primario) else None
+    local_mtime = _mtime_seguro(primario) if local_dados is not None else 0.0
 
-    for pasta in diretorios_fallback():
-        candidato = caminho_sessao(tt, pasta)
-        if os.path.isfile(candidato):
-            return candidato, "fallback"
+    origem_disco = "local" if local_dados is not None else "nenhuma"
+    caminho_disco = primario if local_dados is not None else None
 
-    dados = _ler_cache(tt)
-    if dados:
-        if _gravar_json(primario, dados):
+    if local_dados is None:
+        for pasta in diretorios_fallback():
+            candidato = caminho_sessao(tt, pasta)
+            dados_fb = _ler_json(candidato) if os.path.isfile(candidato) else None
+            if dados_fb is not None:
+                local_dados = dados_fb
+                local_mtime = _mtime_seguro(candidato)
+                origem_disco = "fallback"
+                caminho_disco = candidato
+                break
+
+    env_cache = _ler_envelope_cache(tt)
+    if _deve_preferir_cache(
+        local_dados=local_dados,
+        local_mtime=local_mtime,
+        env_cache=env_cache,
+    ):
+        assert env_cache is not None
+        cache_ts = float(env_cache.get("updated_at") or 0.0)
+        if _gravar_json(primario, env_cache["state"], mtime=cache_ts if cache_ts > 0 else None):
+            ts_final = cache_ts if cache_ts > 0 else _mtime_seguro(primario)
             logger.info(
-                "[PAP] Sessão %s restaurada do cache compartilhado → %s",
+                "[PAP] Sessão %s sincronizada do cache compartilhado → %s (has_pap_auth=%s)",
                 tt,
                 os.path.basename(primario),
+                bool(env_cache.get("has_pap_auth")),
             )
-            return primario, "cache"
-        return None, "cache"
+            return primario, "cache", ts_final
+        if caminho_disco and os.path.isfile(caminho_disco):
+            return caminho_disco, origem_disco, local_mtime
+        return None, "cache", cache_ts
 
-    return None, "nenhuma"
+    if caminho_disco and os.path.isfile(caminho_disco):
+        return caminho_disco, origem_disco, local_mtime
+
+    return None, "nenhuma", 0.0
 
 
-def preparar_sessao_para_login(matricula: str) -> Tuple[Optional[str], str]:
-    """Garante arquivo local antes do Playwright e loga o diagnóstico."""
+def localizar_sessao(matricula: str) -> Tuple[Optional[str], str]:
+    """Retorna (caminho_ou_None, origem) — origem: local|fallback|cache|nenhuma."""
+    caminho, origem, _updated_at = localizar_sessao_com_metadados(matricula)
+    return caminho, origem
+
+
+def preparar_sessao_com_metadados(matricula: str) -> Tuple[Optional[str], str, float]:
+    """Garante arquivo local atualizado antes do Playwright e retorna (caminho, origem, updated_at)."""
     garantir_diretorios()
-    caminho, origem = localizar_sessao(matricula)
+    caminho, origem, updated_at = localizar_sessao_com_metadados(matricula)
     tt = (matricula or "").strip() or "?"
 
     if origem == "fallback" and caminho:
@@ -243,7 +412,14 @@ def preparar_sessao_para_login(matricula: str) -> Tuple[Optional[str], str]:
     else:
         logger.info("[PAP] Sem sessão — %s vai precisar MFA se a Microsoft pedir.", tt)
 
-    return caminho if caminho and os.path.isfile(caminho) else None, origem
+    valido = bool(caminho and os.path.isfile(caminho))
+    return (caminho if valido else None), origem, (updated_at if valido else 0.0)
+
+
+def preparar_sessao_para_login(matricula: str) -> Tuple[Optional[str], str]:
+    """Garante arquivo local antes do Playwright e loga o diagnóstico."""
+    caminho, origem, _updated_at = preparar_sessao_com_metadados(matricula)
+    return caminho, origem
 
 
 def espelhar_arquivo_sessao(matricula: str, caminho_origem: Optional[str] = None) -> bool:
@@ -256,18 +432,23 @@ def espelhar_arquivo_sessao(matricula: str, caminho_origem: Optional[str] = None
     if not dados:
         return False
 
+    agora = max(time.time(), _mtime_seguro(origem))
     ok = True
     for pasta in todos_diretorios():
         destino = caminho_sessao(tt, pasta)
         if os.path.abspath(destino) == os.path.abspath(origem):
             continue
-        if not _gravar_json(destino, dados):
+        if not _gravar_json(destino, dados, mtime=agora):
             ok = False
 
-    if not _gravar_cache(tt, dados):
+    if not _gravar_cache(tt, dados, updated_at=agora):
         ok = False
     else:
-        logger.info("[PAP] Sessão de %s espelhada no cache compartilhado.", tt)
+        logger.info(
+            "[PAP] Sessão de %s espelhada no cache compartilhado (has_pap_auth=%s).",
+            tt,
+            _storage_tem_auth_pap(dados),
+        )
     return ok
 
 
@@ -300,7 +481,9 @@ def invalidar_sessao(
         if dados:
             filtrado = filtrar_dispositivo(dados)
             if filtrado:
-                gravar_sessao_dados(tt, filtrado)
+                # Mantém fallback MS no disco local sem destruir sessão PAP saudável no Redis.
+                _gravar_json(primario, filtrado)
+                _gravar_cache(tt, filtrado)
                 return
 
     for pasta in todos_diretorios():
