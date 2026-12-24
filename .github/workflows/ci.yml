@@ -128,5 +128,6 @@ jobs:
             crm_app.tests.test_whatsapp_webhook_fastpath \
             crm_app.tests.test_esteira_churn_tratamento \
             crm_app.tests.test_views_osab_pap_smoke \
+            crm_app.tests.test_views_fpd_faturas_m10_smoke \
             --settings=gestao_equipes.settings_test \
             --verbosity=2
