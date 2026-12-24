@@ -8,16 +8,17 @@ from rest_framework_simplejwt.authentication import JWTAuthentication
 
 class DisableCsrfForJWT(CsrfViewMiddleware):
     """
-    Desabilita CSRF para requisições com autenticação JWT.
-    Permite que APIs REST com token Bearer funcionem sem CSRF token.
+    Desabilita CSRF para requisições com autenticação JWT em rotas /api/.
+    Permite que APIs REST com token Bearer funcionem sem CSRF token,
+    sem enfraquecer a proteção CSRF em rotas fora de /api/.
     """
     
     def process_view(self, request, view_func, view_args, view_kwargs):
-        # Se a requisição tem um header Authorization com Bearer token, skip CSRF
         auth_header = request.META.get('HTTP_AUTHORIZATION', '')
+        path = request.path_info or request.path or ''
         
-        if auth_header.startswith('Bearer '):
-            # Marca a view como CSRF-exempt para requisições com JWT
+        if path.startswith('/api/') and auth_header.startswith('Bearer '):
+            # Marca a view como CSRF-exempt para requisições com JWT em rotas /api/
             request.csrf_processing_done = True
             return None
         

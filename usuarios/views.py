@@ -573,6 +573,8 @@ class UsuarioViewSet(viewsets.ModelViewSet):
                           ON ccu.constraint_name = tc.constraint_name
                          AND ccu.table_schema = tc.table_schema
                         WHERE tc.constraint_type = 'FOREIGN KEY'
+                          AND tc.table_schema = current_schema()
+                          AND ccu.table_schema = current_schema()
                           AND ccu.table_name = 'usuarios_usuario'
                           AND ccu.column_name = 'id'
                         ORDER BY tc.table_schema, tc.table_name
@@ -592,9 +594,10 @@ class UsuarioViewSet(viewsets.ModelViewSet):
                     utable = connection.ops.quote_name(Usuario._meta.db_table)
                     cursor.execute(f"DELETE FROM {utable} WHERE {connection.ops.quote_name('id')} = %s", [usuario_id])
 
-        except Exception as exc:
+        except Exception:
+            logger.exception("Erro ao excluir definitivamente usuario_id=%s", usuario_id)
             return Response(
-                {'detail': f'Erro ao excluir definitivamente: {str(exc)}'},
+                {'detail': 'Erro interno ao excluir definitivamente o usuário.'},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR
             )
 
@@ -738,7 +741,7 @@ class UsuarioViewSet(viewsets.ModelViewSet):
                 u.email or '',
                 u.cpf or '',
                 u.matricula_pap or '',
-                u.senha_pap or '',
+                "Sim" if (u.senha_pap or '').strip() else "Não",
                 perfil_nome,
                 lider_nome,
                 u.canal or '',
@@ -748,7 +751,7 @@ class UsuarioViewSet(viewsets.ModelViewSet):
                 u.tel_whatsapp_2 or '',
                 u.tel_whatsapp_3 or '',
                 u.brpronto_login or '',
-                u.brpronto_senha or '',
+                "Sim" if (u.brpronto_senha or '').strip() else "Não",
                 u.brpronto_dominio or '',
                 u.meta_comissao if u.meta_comissao is not None else '',
                 u.chave_pix or '',

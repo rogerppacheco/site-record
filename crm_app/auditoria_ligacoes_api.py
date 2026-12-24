@@ -1,3 +1,4 @@
+import hmac
 import io
 import logging
 import re
@@ -776,8 +777,19 @@ class AuditoriaLigacaoWebhookView(APIView):
                         received_src = "body"
                         break
 
-        if configured:
-            if received not in configured:
+        if not configured:
+            if not getattr(settings, "DEBUG", False):
+                logger.error(
+                    "Webhook auditoria recusado: nenhum secret configurado em produção. method=%s path=%s",
+                    request.method,
+                    getattr(request, "path", ""),
+                )
+                return Response(
+                    {"detail": "Webhook indisponível: segredo não configurado."},
+                    status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                )
+        else:
+            if not received or not any(hmac.compare_digest(received, s) for s in configured):
                 # Importante: não registrar o secret em claro
                 logger.warning(
                     "Webhook auditoria recusado (secret mismatch). method=%s path=%s received_src=%s configured_count=%s payload_keys=%s",
@@ -792,9 +804,8 @@ class AuditoriaLigacaoWebhookView(APIView):
         payload = _merge_webhook_payload(request)
         call_id = _webhook_call_id(payload)
         logger.info(
-            "Webhook auditoria recebido. method=%s provider_guess=%s call_id=%s payload_keys=%s duracao=%s status_chamada=%s status_atendimento=%s recording_url_set=%s",
+            "Webhook auditoria recebido. method=%s call_id=%s payload_keys=%s duracao=%s status_chamada=%s status_atendimento=%s recording_url_set=%s",
             request.method,
-            ligacao.provedor if (False) else "unknown",
             call_id,
             list(payload.keys())[:25],
             (_webhook_duracao(payload) if payload else 0),

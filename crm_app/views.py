@@ -567,7 +567,7 @@ from rest_framework.permissions import IsAuthenticated, AllowAny
 # --- NOVO ENDPOINT: Buscar Fatura NIO para Bonus M-10 ---
 # Plano A = mesma consulta do WhatsApp: consultar_dividas_nio (API /params + REST). Sem Playwright.
 @api_view(["POST"])
-@permission_classes([AllowAny])
+@permission_classes([IsAuthenticated])
 def buscar_fatura_nio_bonus_m10(request):
     import logging
     import re
@@ -1021,13 +1021,14 @@ class MotivoPendenciaListCreateView(generics.ListCreateAPIView):
             if 'pkey' in str(e) or 'unique constraint' in str(e).lower():
                 # Tenta corrigir a sequência
                 table_name = MotivoPendencia._meta.db_table
+                quoted_table = connection.ops.quote_name(table_name)
                 with connection.cursor() as cursor:
-                    cursor.execute(f"SELECT COALESCE(MAX(id), 0) FROM {table_name};")
+                    cursor.execute(f"SELECT COALESCE(MAX(id), 0) FROM {quoted_table};")
                     max_id = cursor.fetchone()[0]
-                    cursor.execute(f"SELECT pg_get_serial_sequence('{table_name}', 'id');")
+                    cursor.execute("SELECT pg_get_serial_sequence(%s, 'id');", [table_name])
                     seq_name = cursor.fetchone()[0]
                     if seq_name:
-                        cursor.execute(f"SELECT setval(%s, %s, true);", [seq_name, max_id])
+                        cursor.execute("SELECT setval(%s, %s, true);", [seq_name, max_id])
                 # Tenta salvar novamente
                 serializer.save()
             else:
@@ -3381,9 +3382,9 @@ class VendaViewSet(viewsets.ModelViewSet):
 
             return Response({"status": "Auditoria finalizada com sucesso."})
 
-        except Exception as e:
-            logger.error(f"Erro crítico auditoria: {str(e)}", exc_info=True)
-            return Response({"detail": f"Erro ao salvar dados: {str(e)}"}, status=status.HTTP_400_BAD_REQUEST)
+        except Exception:
+            logger.exception("Erro crítico auditoria")
+            return Response({"detail": "Erro ao salvar dados da auditoria."}, status=status.HTTP_400_BAD_REQUEST)
 
     def _sincronizar_sequencia_cliente(self):
         from django.db import connection
@@ -19310,10 +19311,10 @@ from django.http import FileResponse, JsonResponse, Http404
 from pathlib import Path
 import os
 from datetime import datetime
-from rest_framework.permissions import AllowAny
+from rest_framework.permissions import IsAdminUser
 
 @api_view(['GET'])
-@permission_classes([AllowAny])  # Temporariamente AllowAny para debug - depois mudar para IsAuthenticated
+@permission_classes([IsAdminUser])
 def listar_screenshots_debug(request):
     """
     Lista todos os screenshots de debug do Plano B (Nio Negocia)
@@ -19411,18 +19412,17 @@ def listar_screenshots_debug(request):
             'debug': debug_info  # Adicionar informações de debug
         })
     
-    except Exception as e:
-        import traceback
+    except Exception:
+        logger.exception("Erro ao listar screenshots de debug")
         return JsonResponse({
-            'erro': str(e),
-            'traceback': traceback.format_exc(),
+            'erro': 'Erro interno ao listar screenshots.',
             'total': 0,
             'screenshots': []
         }, status=500)
 
 
 @api_view(['GET'])
-@permission_classes([AllowAny])  # Temporariamente AllowAny para debug - depois mudar para IsAuthenticated
+@permission_classes([IsAdminUser])
 def baixar_screenshot_debug(request, nome_arquivo):
     """
     Baixa um screenshot específico de debug
@@ -19439,10 +19439,13 @@ def baixar_screenshot_debug(request, nome_arquivo):
         
         # Caminho para a pasta downloads (usar settings.BASE_DIR para produção)
         base_dir = Path(settings.BASE_DIR)
-        downloads_dir = base_dir / 'downloads'
-        arquivo = downloads_dir / nome_arquivo
-        
-        if not arquivo.exists():
+        downloads_dir = (base_dir / 'downloads').resolve()
+        arquivo = (downloads_dir / nome_arquivo).resolve()
+
+        if arquivo.parent != downloads_dir:
+            return JsonResponse({'erro': 'Nome de arquivo inválido.'}, status=400)
+
+        if not arquivo.is_file():
             return JsonResponse({
                 'erro': 'Arquivo não encontrado'
             }, status=404)
@@ -19469,9 +19472,10 @@ def baixar_screenshot_debug(request, nome_arquivo):
         return JsonResponse({
             'erro': 'Arquivo não encontrado'
         }, status=404)
-    except Exception as e:
+    except Exception:
+        logger.exception("Erro ao baixar screenshot de debug: %s", nome_arquivo)
         return JsonResponse({
-            'erro': str(e)
+            'erro': 'Erro interno ao baixar arquivo.'
         }, status=500)
 
 

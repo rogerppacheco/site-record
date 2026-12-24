@@ -3,7 +3,9 @@ Endpoints de saúde para probe do Railway e monitoramento interno.
 """
 from __future__ import annotations
 
+import hmac
 import io
+import logging
 import os
 import time
 from typing import Any
@@ -14,6 +16,8 @@ from django.http import HttpRequest, JsonResponse
 from django.views import View
 from django.views.decorators.csrf import csrf_exempt
 from django.utils.decorators import method_decorator
+
+logger = logging.getLogger(__name__)
 
 
 def _memoria_mb() -> float | None:
@@ -53,17 +57,31 @@ class ReadyView(View):
                 cursor.fetchone()
             db_ms = round((time.monotonic() - t0) * 1000, 1)
             return JsonResponse({"status": "ok", "database": "up", "db_latency_ms": db_ms})
-        except Exception as exc:
+        except Exception:
+            logger.exception("Readiness check falhou ao consultar o banco de dados")
             return JsonResponse(
-                {"status": "error", "database": "down", "detail": str(exc)[:200]},
+                {"status": "error", "database": "down"},
                 status=503,
             )
 
 
 class MetricsView(View):
-    """Métricas leves para diagnóstico interno (sem autenticação — não expõe dados sensíveis)."""
+    """Métricas leves para diagnóstico interno (protegido por X-Metrics-Token)."""
 
     def get(self, request: HttpRequest) -> JsonResponse:
+        token_esperado = (
+            getattr(settings, "METRICS_TOKEN", "")
+            or os.environ.get("METRICS_TOKEN", "")
+        ).strip()
+        if not token_esperado:
+            return JsonResponse(
+                {"error": "Metrics indisponível: token não configurado."},
+                status=503,
+            )
+        token_recebido = (request.headers.get("X-Metrics-Token") or "").strip()
+        if not token_recebido or not hmac.compare_digest(token_recebido, token_esperado):
+            return JsonResponse({"error": "Forbidden"}, status=403)
+
         pap_queue_pending = 0
         pap_queue_running = 0
         webhook_queue_pending = 0
@@ -125,13 +143,19 @@ class MetricsView(View):
 @method_decorator(csrf_exempt, name='dispatch')
 class ManutencaoView(View):
     """Endpoint de manutenção para rodar management commands no servidor.
-    Protegido pelo SECRET_KEY via header X-Manutencao-Token.
+    Protegido por MANUTENCAO_TOKEN via header X-Manutencao-Token.
     """
 
     def post(self, request: HttpRequest) -> JsonResponse:
-        token_esperado = settings.SECRET_KEY
-        token_recebido = request.headers.get('X-Manutencao-Token', '')
-        if token_recebido != token_esperado:
+        token_esperado = (
+            getattr(settings, 'MANUTENCAO_TOKEN', '')
+            or os.environ.get('MANUTENCAO_TOKEN', '')
+        ).strip()
+        if not token_esperado:
+            return JsonResponse({'error': 'Manutenção desabilitada: token não configurado.'}, status=503)
+
+        token_recebido = (request.headers.get('X-Manutencao-Token') or '').strip()
+        if not token_recebido or not hmac.compare_digest(token_recebido, token_esperado):
             return JsonResponse({'error': 'Forbidden'}, status=403)
 
         comando = request.POST.get('comando') or ''
@@ -148,5 +172,6 @@ class ManutencaoView(View):
             call_command(comando, stdout=buf, stderr=buf)
             output = buf.getvalue()
             return JsonResponse({'success': True, 'output': output})
-        except Exception as exc:
-            return JsonResponse({'success': False, 'error': str(exc)}, status=500)
+        except Exception:
+            logger.exception("Erro ao executar comando de manutenção: %s", comando)
+            return JsonResponse({'success': False, 'error': 'Erro interno ao executar comando.'}, status=500)
