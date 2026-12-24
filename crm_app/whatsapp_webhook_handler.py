@@ -657,10 +657,24 @@ CREDITO_INTERVALO_MIN_SEG = 60  # 1 minuto entre análises
 STATUS_ONLINE_MAX_WAIT_SECONDS = 180  # evita sessão "presa" em aguardando_online
 
 
-def _buscar_usuario_por_telefone(telefone: str):
-    """Busca usuário ativo por qualquer um dos 3 números de WhatsApp."""
+def _tel_whatsapp_normalizado_expr():
+    """Expressão ORM pura que remove '-', ' ', '(' e ')' de tel_whatsapp (sem .extra())."""
+    from django.db.models import Value
+    from django.db.models.functions import Replace
+
+    expr = Replace('tel_whatsapp', Value('-'), Value(''))
+    expr = Replace(expr, Value(' '), Value(''))
+    expr = Replace(expr, Value('('), Value(''))
+    expr = Replace(expr, Value(')'), Value(''))
+    return expr
+
+
+def _buscar_usuario_por_telefone(telefone: str, *, incluir_secundarios: bool = True):
+    """Busca usuário ativo por telefone de WhatsApp usando ORM puro (sem .extra())."""
     from usuarios.models import Usuario
-    telefone_limpo = re.sub(r'\D', '', telefone)
+    telefone_limpo = re.sub(r'\D', '', telefone or '')
+    if not telefone_limpo:
+        return None
     telefones_variantes = {telefone_limpo}
     if telefone_limpo.startswith('55') and len(telefone_limpo) > 11:
         telefones_variantes.add(telefone_limpo[2:])
@@ -670,25 +684,27 @@ def _buscar_usuario_por_telefone(telefone: str):
         telefones_variantes.add(telefone_limpo[-8:])
     if len(telefone_limpo) >= 9:
         telefones_variantes.add(telefone_limpo[-9:])
+    tel_norm_expr = _tel_whatsapp_normalizado_expr()
     for tel_var in telefones_variantes:
-        usuario = Usuario.objects.filter(
-            is_active=True
-        ).extra(
-            where=["REPLACE(REPLACE(REPLACE(REPLACE(tel_whatsapp, '-', ''), ' ', ''), '(', ''), ')', '') LIKE %s"],
-            params=[f'%{tel_var}%']
-        ).first()
+        usuario = (
+            Usuario.objects.filter(is_active=True)
+            .annotate(tel_norm=tel_norm_expr)
+            .filter(tel_norm__contains=tel_var)
+            .first()
+        )
         if usuario:
             return usuario
     for tel_var in telefones_variantes:
         usuario = Usuario.objects.filter(tel_whatsapp__icontains=tel_var, is_active=True).first()
         if usuario:
             return usuario
-        usuario = Usuario.objects.filter(tel_whatsapp_2__icontains=tel_var, is_active=True).first()
-        if usuario:
-            return usuario
-        usuario = Usuario.objects.filter(tel_whatsapp_3__icontains=tel_var, is_active=True).first()
-        if usuario:
-            return usuario
+        if incluir_secundarios:
+            usuario = Usuario.objects.filter(tel_whatsapp_2__icontains=tel_var, is_active=True).first()
+            if usuario:
+                return usuario
+            usuario = Usuario.objects.filter(tel_whatsapp_3__icontains=tel_var, is_active=True).first()
+            if usuario:
+                return usuario
     return None
 
 
@@ -2367,57 +2383,12 @@ def _iniciar_fluxo_venda(telefone: str, sessao) -> str:
     if not pap_nio_habilitado():
         return MSG_PAP_DESATIVADO
 
-    # Limpar telefone - remover tudo que não for número
-    telefone_limpo = re.sub(r'\D', '', telefone)
+    # Limpar telefone e buscar usuário ativo via ORM puro (mesmos filtros: apenas tel_whatsapp principal)
+    telefone_limpo = re.sub(r'\D', '', telefone or '')
     logger.info(f"[VENDA] Buscando usuário para telefone: {telefone} -> limpo: {telefone_limpo}")
-    
-    usuario = None
-    
-    # Criar variantes do telefone para busca
-    telefones_variantes = set()
-    telefones_variantes.add(telefone_limpo)
-    
-    # Sem DDI (55)
-    if telefone_limpo.startswith('55') and len(telefone_limpo) > 11:
-        telefones_variantes.add(telefone_limpo[2:])  # Remove 55
-    
-    # Com DDI (55)
-    if not telefone_limpo.startswith('55') and len(telefone_limpo) >= 10:
-        telefones_variantes.add('55' + telefone_limpo)
-    
-    # Últimos 8 e 9 dígitos (número local)
-    if len(telefone_limpo) >= 8:
-        telefones_variantes.add(telefone_limpo[-8:])
-    if len(telefone_limpo) >= 9:
-        telefones_variantes.add(telefone_limpo[-9:])
-    
-    logger.info(f"[VENDA] Variantes de telefone para busca: {telefones_variantes}")
-    
-    # Buscar usuário ativo com qualquer uma das variantes
-    for tel_var in telefones_variantes:
-        # Buscar onde o campo tel_whatsapp contenha os dígitos
-        usuarios_encontrados = Usuario.objects.filter(
-            is_active=True
-        ).extra(
-            where=["REPLACE(REPLACE(REPLACE(REPLACE(tel_whatsapp, '-', ''), ' ', ''), '(', ''), ')', '') LIKE %s"],
-            params=[f'%{tel_var}%']
-        )
-        
-        if usuarios_encontrados.exists():
-            usuario = usuarios_encontrados.first()
-            logger.info(f"[VENDA] Usuário encontrado: {usuario.username} (ID: {usuario.id})")
-            break
-    
-    # Fallback: busca simples por contains
-    if not usuario:
-        for tel_var in telefones_variantes:
-            usuario = Usuario.objects.filter(
-                tel_whatsapp__icontains=tel_var, 
-                is_active=True
-            ).first()
-            if usuario:
-                logger.info(f"[VENDA] Usuário encontrado (fallback): {usuario.username}")
-                break
+    usuario = _buscar_usuario_por_telefone(telefone, incluir_secundarios=False)
+    if usuario:
+        logger.info(f"[VENDA] Usuário encontrado: {usuario.username} (ID: {usuario.id})")
     
     if not usuario:
         logger.warning(f"[VENDA] Nenhum usuário encontrado para telefone: {telefone_limpo}")
