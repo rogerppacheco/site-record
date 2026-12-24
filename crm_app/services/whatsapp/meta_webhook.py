@@ -86,6 +86,12 @@ def validar_assinatura_meta(
     header = str(header).strip()
 
     if not secret:
+        # TODO(seguranca): ligar META_WEBHOOK_REQUIRE_SIGNATURE=True no Railway assim que META_APP_SECRET for configurado.
+        if getattr(settings, "META_WEBHOOK_REQUIRE_SIGNATURE", False):
+            logger.error(
+                "[MetaWebhook] POST Cloud API recusado: META_WEBHOOK_REQUIRE_SIGNATURE ativo sem META_APP_SECRET."
+            )
+            return False, "Assinatura Meta obrigatória, mas META_APP_SECRET não configurado"
         if header:
             logger.warning(
                 "[MetaWebhook] Assinatura presente, mas META_APP_SECRET ausente."

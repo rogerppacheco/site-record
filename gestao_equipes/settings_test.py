@@ -9,3 +9,6 @@ DATABASES = {
     }
 }
 DATABASES.pop('unpooled', None)
+
+# Em testes locais (APIClient/TestCase usa HTTP), evita redirecionamento 301 de HTTPS
+SECURE_SSL_REDIRECT = False

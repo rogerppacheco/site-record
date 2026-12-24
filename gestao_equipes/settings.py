@@ -21,10 +21,10 @@ ALLOWED_HOSTS = [
     'healthcheck.railway.app',
     # Permite qualquer subdomínio do Railway
     '.up.railway.app',
-    # Teste local: ngrok (ex.: d021-177-137-82-21.ngrok-free.app)
-    '.ngrok-free.app',
-    '.ngrok.io',
 ]
+if DEBUG:
+    # Teste local: ngrok (restrito a DEBUG; em produção usar EXTRA_ALLOWED_HOSTS se necessário)
+    ALLOWED_HOSTS += ['.ngrok-free.app', '.ngrok.io']
 ALLOWED_HOSTS += [
     h.strip() for h in config('EXTRA_ALLOWED_HOSTS', default='').split(',')
     if h.strip() and h.strip() not in ALLOWED_HOSTS
@@ -198,7 +198,7 @@ REST_FRAMEWORK = {
         'rest_framework.authentication.SessionAuthentication',
     ),
     'DEFAULT_PERMISSION_CLASSES': (
-        'rest_framework.permissions.AllowAny',
+        'rest_framework.permissions.IsAuthenticated',
     ),
     # ✅ PAGINAÇÃO PARA PERFORMANCE
     'DEFAULT_PAGINATION_CLASS': 'rest_framework.pagination.PageNumberPagination',
@@ -242,11 +242,24 @@ CSRF_TRUSTED_ORIGINS = [
     'https://recordpap.com.br',
 ]
 
+SESSION_COOKIE_HTTPONLY = True
 SESSION_COOKIE_SECURE = not DEBUG
 CSRF_COOKIE_SECURE = not DEBUG
 SESSION_COOKIE_SAMESITE = 'Lax'
 CSRF_COOKIE_SAMESITE = 'Lax'
 X_FRAME_OPTIONS = 'SAMEORIGIN'
+SECURE_CONTENT_TYPE_NOSNIFF = True
+SECURE_REFERRER_POLICY = 'strict-origin-when-cross-origin'
+
+if not DEBUG:
+    SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+    SECURE_HSTS_SECONDS = config('SECURE_HSTS_SECONDS', default=3600, cast=int)
+    SECURE_HSTS_INCLUDE_SUBDOMAINS = config('SECURE_HSTS_INCLUDE_SUBDOMAINS', default=False, cast=bool)
+    SECURE_SSL_REDIRECT = config('SECURE_SSL_REDIRECT', default=True, cast=bool)
+    SECURE_REDIRECT_EXEMPT = [r'^health/$', r'^ready/$']
+
+# Flag pronta para tornar meta_webhook fail-closed assim que META_APP_SECRET estiver definido no Railway
+META_WEBHOOK_REQUIRE_SIGNATURE = config('META_WEBHOOK_REQUIRE_SIGNATURE', default=False, cast=bool)
 
 # --- CONFIGURAÇÕES DE E-MAIL (UOL Host — bo@recordpap.com.br) ---
 # SMTP: smtps.uhserver.com:465 SSL. Credenciais vêm do .env (não versionar senha).

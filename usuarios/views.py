@@ -337,6 +337,7 @@ class GestaoAcessosGruposView(APIView):
         return Response(serializer.data)
 
 class LoginView(TokenObtainPairView):
+    permission_classes = [AllowAny]
     serializer_class = CustomTokenObtainPairSerializer
 
 class GrupoViewSet(viewsets.ModelViewSet):
