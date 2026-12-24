@@ -127,5 +127,6 @@ jobs:
             crm_app.tests.test_funil_template_envio_service \
             crm_app.tests.test_whatsapp_webhook_fastpath \
             crm_app.tests.test_esteira_churn_tratamento \
+            crm_app.tests.test_views_osab_pap_smoke \
             --settings=gestao_equipes.settings_test \
             --verbosity=2
