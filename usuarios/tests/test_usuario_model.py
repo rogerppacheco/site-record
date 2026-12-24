@@ -4,7 +4,7 @@ from django.test import TestCase
 from django.contrib.auth import get_user_model
 
 # Importe os modelos que você vai precisar testar
-from .models import Perfil, Usuario
+from usuarios.models import Perfil, Usuario
 
 class UsuarioModelTest(TestCase):
     """

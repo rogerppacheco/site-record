@@ -6,7 +6,7 @@ from django.urls import reverse
 
 # Importe os modelos necessários dos seus apps
 from usuarios.models import Usuario, Perfil, PermissaoPerfil
-from .models import Operadora, Plano, FormaPagamento, Cliente, Venda, StatusCRM
+from crm_app.models import Operadora, Plano, FormaPagamento, Cliente, Venda, StatusCRM
 
 class VendaAPITest(APITestCase):
     """

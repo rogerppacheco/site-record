@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      SECRET_KEY: ci-dummy-secret-key-not-for-production-use-only
+      DEBUG: "False"
+      DJANGO_SETTINGS_MODULE: gestao_equipes.settings_test
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install ruff
+
+      - name: Lint crítico com ruff (sintaxe e nomes indefinidos)
+        run: ruff check --select=E9,F63,F7,F82 gestao_equipes usuarios crm_app core presenca relatorios osab
+
+      - name: Django system check (SQLite isolado)
+        run: python manage.py check --settings=gestao_equipes.settings_test
+
+      - name: Testes unitários compatíveis com SQLite
+        run: |
+          python manage.py test \
+            gestao_equipes \
+            usuarios.tests.test_usuario_model \
+            crm_app.tests.test_gdp_preco_service \
+            crm_app.tests.test_processar_fila_boas_vindas \
+            crm_app.tests.test_whatsapp_webhook_token \
+            crm_app.tests.test_fpd_chave_importacao \
+            crm_app.tests.test_performance_helpers \
+            --settings=gestao_equipes.settings_test \
+            --verbosity=2
