@@ -20,3 +20,7 @@ site-record.git/
 .playwright_google_profile/
 node_modules/
 *.zip
+temp/
+logs/
+tmp_auditoria_script.js
+docs/relatorios/

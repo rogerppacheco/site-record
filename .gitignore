@@ -47,3 +47,10 @@ pap_sessions/*.json
 # Perfil tempor�rio Chrome/CDP (nunca versionar)
 .chrome_cdp_tmp/
 
+# Higiene do repositório (artefatos locais, mídia, logs, temporários e relatórios)
+media/
+temp/
+logs/
+tmp_auditoria_script.js
+docs/relatorios/
+
