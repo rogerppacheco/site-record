@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+from datetime import date
 from decimal import Decimal
 
 from django.test import SimpleTestCase
@@ -263,6 +264,8 @@ class ReemissaoAntecipacaoEsteiraTests(SimpleTestCase):
 
 class ComplementoMeiVsCnpjTests(SimpleTestCase):
     def test_mei_usa_tabela_pap_no_complemento(self) -> None:
+        from crm_app.comissao_folha_service import chave_linha_folha
+
         venda = _VendaStub(
             pk=20,
             adiantamento_sabado_marcado=True,
@@ -271,6 +274,7 @@ class ComplementoMeiVsCnpjTests(SimpleTestCase):
             plano=_PlanoStub('500 MB'),
             cliente=_ClienteStub(cpf_cnpj='12345678000199'),
             classificacao_mei='MEI',
+            data_instalacao=date(2026, 9, 15),
         )
         res = calcular_complemento_adiantamento_sabado_folha(
             [venda],
@@ -279,11 +283,14 @@ class ComplementoMeiVsCnpjTests(SimpleTestCase):
             usar_manual=False,
         )
         self.assertEqual(30.0, res['total_complemento'])
-        self.assertEqual('plano_1_PAP', res['por_venda'][20]['chave'])
+        self.assertEqual('500MB_PAP', res['por_venda'][20]['chave'])
+        self.assertEqual('plano_1_PAP', chave_linha_folha(venda, 'CPF'))
         self.assertEqual('MEI', res['detalhes'][0]['classificacao_mei'])
         self.assertEqual('CPF', res['detalhes'][0]['tipo_cliente'])
 
     def test_nmei_usa_tabela_cnpj_no_complemento(self) -> None:
+        from crm_app.comissao_folha_service import chave_linha_folha
+
         venda = _VendaStub(
             pk=21,
             adiantamento_sabado_marcado=True,
@@ -292,6 +299,7 @@ class ComplementoMeiVsCnpjTests(SimpleTestCase):
             plano=_PlanoStub('500 MB'),
             cliente=_ClienteStub(cpf_cnpj='12345678000199'),
             classificacao_mei='NMEI',
+            data_instalacao=date(2026, 9, 15),
         )
         res = calcular_complemento_adiantamento_sabado_folha(
             [venda],
@@ -300,4 +308,40 @@ class ComplementoMeiVsCnpjTests(SimpleTestCase):
             usar_manual=False,
         )
         self.assertEqual(30.0, res['total_complemento'])
-        self.assertEqual('plano_1_CNPJ', res['por_venda'][21]['chave'])
+        self.assertEqual('500MB_CNPJ', res['por_venda'][21]['chave'])
+        self.assertEqual('plano_1_CNPJ', chave_linha_folha(venda, 'CNPJ'))
+
+    def test_pos_outubro_usa_chave_banda_no_complemento(self) -> None:
+        from crm_app.comissao_folha_service import chave_linha_folha
+
+        v_mei = _VendaStub(
+            pk=22,
+            adiantamento_sabado_marcado=True,
+            adiantamento_sabado_valor_pago=Decimal('150.00'),
+            flag_desc_adiantamento_sabado=False,
+            plano=_PlanoStub('500 MB'),
+            cliente=_ClienteStub(cpf_cnpj='12345678000199'),
+            classificacao_mei='MEI',
+            data_instalacao=date(2026, 10, 15),
+        )
+        v_nmei = _VendaStub(
+            pk=23,
+            adiantamento_sabado_marcado=True,
+            adiantamento_sabado_valor_pago=Decimal('220.00'),
+            flag_desc_adiantamento_sabado=False,
+            plano=_PlanoStub('500 MB'),
+            cliente=_ClienteStub(cpf_cnpj='12345678000199'),
+            classificacao_mei='NMEI',
+            data_instalacao=date(2026, 10, 15),
+        )
+        res = calcular_complemento_adiantamento_sabado_folha(
+            [v_mei, v_nmei],
+            faixa_regra_total=_FaixaStub(valor_500mb_cnpj=250.0, valor_500mb_pap=180.0),
+            config=None,
+            usar_manual=False,
+        )
+        self.assertEqual(60.0, res['total_complemento'])
+        self.assertEqual('500MB_PAP', res['por_venda'][22]['chave'])
+        self.assertEqual('500MB_CNPJ', res['por_venda'][23]['chave'])
+        self.assertEqual('500MB_PAP', chave_linha_folha(v_mei, 'CPF'))
+        self.assertEqual('500MB_CNPJ', chave_linha_folha(v_nmei, 'CNPJ'))
