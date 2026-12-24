@@ -1,10 +1,26 @@
 # Worker Celery do site-record (disparos Funil WhatsApp + tasks shared).
-# Sem Playwright — mais leve que pap/scheduler.
-FROM python:3.11-bookworm
+# Sem Playwright — imagem slim enxuta com tini.
+FROM python:3.11-slim-bookworm
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    tini \
+    gcc \
+    pkg-config \
+    libcairo2-dev \
+    default-libmysqlclient-dev \
+    libpq-dev \
+    && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
+
+COPY requirements.txt /app/requirements.txt
+RUN pip install --no-cache-dir --upgrade pip \
+    && pip install --no-cache-dir -r requirements.txt
+
 COPY . /app/
 
-RUN pip install --upgrade pip && pip install -r requirements.txt
-
+ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["celery", "-A", "core_config", "worker", "--concurrency=1", "--max-tasks-per-child=15", "--loglevel=info"]

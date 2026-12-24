@@ -4,13 +4,16 @@ set -e
 WORKERS="${GUNICORN_WORKERS:-2}"
 THREADS="${GUNICORN_THREADS:-2}"
 
-# Railway usa Dockerfile (não executa Procfile release) — migrações + cache.
+# Railway usa Dockerfile (não executa Procfile release) — migrações + cache fallback.
 if [ -f /app/scripts/migrate_unpooled.sh ]; then
   sh /app/scripts/migrate_unpooled.sh --noinput
 else
   python manage.py migrate --noinput
 fi
-python manage.py createcachetable 2>/dev/null || true
+# Mantém criação da tabela apenas como fallback para ambientes sem REDIS_URL.
+if [ -z "${REDIS_URL:-}" ] && [ -z "${CACHE_URL:-}" ]; then
+  python manage.py createcachetable 2>/dev/null || true
+fi
 
 # --clear: no Docker o COPY zera mtimes iguais e o collectstatic sem --clear
 # marca tudo como "unmodified", mantendo staticfiles/ commitado (menu.js v5 etc.).
@@ -26,12 +29,11 @@ if ! grep -qE 'MENU\.JS v6\.' /app/staticfiles/js/menu.js 2>/dev/null \
 fi
 echo "[STATIC] menu.js v6.x OK"
 
-echo "[GUNICORN] workers=${WORKERS} threads=${THREADS} timeout=1200"
+echo "[GUNICORN] workers=${WORKERS} threads=${THREADS} timeout=300 graceful_timeout=60"
 
 exec gunicorn gestao_equipes.wsgi \
-  --timeout 1200 \
-  --graceful-timeout 1200 \
+  --timeout 300 \
+  --graceful-timeout 60 \
   --keep-alive 5 \
-  --preload \
   --workers "${WORKERS}" \
   --threads "${THREADS}"
