@@ -3461,6 +3461,777 @@ def _forcar_sim_confirmacao_cliente_pap(sessao, telefone_vendedor: str) -> str:
     )
 
 
+
+# --- Helpers unificados do PAP worker (promovidos de _processar_etapa_venda) ---
+def _executar_ops_django_sync(func):
+    """Executa operações Django em thread limpa (evita SynchronousOnlyOperation após Playwright)."""
+    q = queue.Queue()
+    def run():
+        try:
+            import django.db
+            django.db.close_old_connections()
+            func()
+            q.put(None)
+        except Exception as e:
+            q.put(e)
+    t = threading.Thread(target=run)
+    t.start()
+    t.join(timeout=60)
+    if not q.empty():
+        exc = q.get()
+        if exc:
+            raise exc
+
+
+def _run_sync_returning(callable):
+    """Executa callable em thread e retorna o valor (para leituras Django no PAP worker)."""
+    result = [None]
+    exc_holder = [None]
+    def run():
+        try:
+            import django.db
+            django.db.close_old_connections()
+            result[0] = callable()
+        except Exception as e:
+            exc_holder[0] = e
+    t = threading.Thread(target=run)
+    t.start()
+    t.join(timeout=60)
+    if exc_holder[0]:
+        raise exc_holder[0]
+    return result[0]
+
+
+def _pap_worker_loop(
+    cmd_queue,
+    sessao_id,
+    telefone,
+    bo_id,
+    *,
+    whatsapp_service_cls=None,
+    executar_ops_sync=_executar_ops_django_sync,
+    run_sync_returning=_run_sync_returning,
+):
+    """Loop do worker: processa comandos na mesma thread da automação (evita 'cannot switch to different thread')."""
+    if whatsapp_service_cls is None:
+        from crm_app.whatsapp_service import WhatsAppService as whatsapp_service_cls
+    WhatsAppService = whatsapp_service_cls
+    _executar_ops_django_sync = executar_ops_sync
+    _run_sync_returning = run_sync_returning
+    from crm_app.models import SessaoWhatsapp
+    from crm_app.pool_bo_pap import liberar_bo
+    while True:
+        try:
+            with _automacoes_lock:
+                ctx = _automacoes_pap_ativas.get(sessao_id)
+            if not ctx:
+                break
+            now_ts = time.monotonic()
+            deadline = ctx.get('session_deadline')
+            if deadline is None:
+                deadline = now_ts + SESSION_TIMEOUT_SECONDS
+                with _automacoes_lock:
+                    if sessao_id in _automacoes_pap_ativas:
+                        _automacoes_pap_ativas[sessao_id]['session_deadline'] = deadline
+            remaining = max(0, deadline - now_ts)
+            if remaining <= 0:
+                logger.info("[VENDER] Sessão encerrada por tempo (10 min sem comando ou limite de prorrogação)")
+                break
+            cmd = cmd_queue.get(timeout=min(60, remaining))
+        except queue.Empty:
+            continue
+        if cmd.get('action') == 'STOP':
+            break
+        if cmd.get('action') == 'ESTENDER':
+            with _automacoes_lock:
+                ctx = _automacoes_pap_ativas.get(sessao_id)
+            if not ctx:
+                break
+            ext = ctx.get('extension_count', 0)
+            if ext >= MAX_EXTEND_SESSION_COUNT:
+                def _msg_limite():
+                    WhatsAppService().enviar_mensagem_texto(
+                        telefone,
+                        "⚠️ Limite de prorrogações atingido (máx. %d). Continue o atendimento ou digite *CANCELAR*."
+                        % MAX_EXTEND_SESSION_COUNT,
+                    )
+                _executar_ops_django_sync(_msg_limite)
+            else:
+                with _automacoes_lock:
+                    if sessao_id in _automacoes_pap_ativas:
+                        _automacoes_pap_ativas[sessao_id]['extension_count'] = ext + 1
+                        _automacoes_pap_ativas[sessao_id]['session_deadline'] = time.monotonic() + (EXTEND_SESSION_MINUTES * 60)
+                restantes = MAX_EXTEND_SESSION_COUNT - ext - 1
+                def _msg_ok():
+                    WhatsAppService().enviar_mensagem_texto(
+                        telefone,
+                        "⏱ Tempo *estendido* em mais %d min. Você pode prorrogar mais %d vez(es)."
+                        % (EXTEND_SESSION_MINUTES, restantes),
+                    )
+                _executar_ops_django_sync(_msg_ok)
+            continue
+        try:
+            with _automacoes_lock:
+                ctx = _automacoes_pap_ativas.get(sessao_id)
+            if not ctx:
+                break
+            automacao = ctx['automacao']
+            dados = ctx.get('dados', {})
+            action = cmd.get('action')
+
+            matricula_replay = (
+                ctx.get('vendedor_matricula')
+                or (dados or {}).get('matricula_pap')
+                or ''
+            )
+            if matricula_replay:
+                etapa_wpp_cur = _run_sync_returning(
+                    lambda: (SessaoWhatsapp.objects.get(id=sessao_id).etapa or '')
+                )
+                dados_merge = {**(ctx.get('dados') or {}), **(dados or {})}
+                ok_rec, msg_rec = automacao.tentar_recuperar_portal_reset_etapa1(
+                    dados_merge, str(matricula_replay), etapa_wpp_cur or ''
+                )
+                if not ok_rec:
+                    def _sync_recuperacao_falhou():
+                        sess = SessaoWhatsapp.objects.get(id=sessao_id)
+                        d_fail = dict(sess.dados_temp or {})
+                        d_fail['_ultimo_cmd_erro'] = cmd
+                        sess.dados_temp = d_fail
+                        sess.etapa = 'venda_erro_retry'
+                        sess.save()
+                        with _automacoes_lock:
+                            if sessao_id in _automacoes_pap_ativas:
+                                _automacoes_pap_ativas[sessao_id]['dados'] = d_fail
+                        WhatsAppService().enviar_mensagem_texto(
+                            telefone,
+                            "⚠️ O portal voltou para a *Etapa 1* após um erro e *não foi possível reaplicar* todos os dados automaticamente.\n\n"
+                            f"Detalhe: {msg_rec}\n\n"
+                            "Digite *REPETIR* para tentar de novo ou *VENDER* para recomeçar.",
+                        )
+                    _executar_ops_django_sync(_sync_recuperacao_falhou)
+                    continue
+                merged_ctx = automacao._pap_merge_dados_sessao_para_replay(
+                    _run_sync_returning(lambda: (SessaoWhatsapp.objects.get(id=sessao_id).dados_temp or {}))
+                )
+                with _automacoes_lock:
+                    if sessao_id in _automacoes_pap_ativas:
+                        _automacoes_pap_ativas[sessao_id]['dados'] = merged_ctx
+                dados = merged_ctx
+
+            if action == 'etapa2_viabilidade':
+                cep_v = cmd.get('cep', '')
+                numero_v = cmd.get('numero', '')
+                referencia_v = cmd.get('referencia', '')
+                sucesso, msg, extra = automacao.etapa2_viabilidade(cep_v, numero_v, referencia_v)
+                # Códigos especiais primeiro: viabilidade só está concluída quando não há escolha pendente
+                if isinstance(extra, dict) and extra.get('_codigo') == 'MULTIPLOS_ENDERECOS':
+                    lista = extra.get('lista', [])
+                    with _automacoes_lock:
+                        _automacoes_pap_ativas[sessao_id] = {'automacao': automacao, 'phase': 'viabilidade_endereco', 'bo_usuario_id': bo_id, 'telefone': telefone, 'cmd_queue': ctx.get('cmd_queue') or cmd_queue}
+                    # Incluir referencia no dados_temp para que, ao usuário escolher "1", o cmd tenha referencia
+                    dados_multi = {**dados, 'referencia': referencia_v, 'viabilidade_lista_enderecos': lista}
+                    def _multi():
+                        sess = SessaoWhatsapp.objects.get(id=sessao_id)
+                        sess.etapa = 'venda_selecionar_endereco'
+                        sess.dados_temp = dados_multi
+                        sess.save()
+                        linha = "\n".join(f"  {p['indice']} - {p['texto']}" for p in lista)
+                        WhatsAppService().enviar_mensagem_texto(telefone, f"📋 *Múltiplos endereços:*\n\n{linha}\n\nDigite o *número* do endereço (ex: 1, 2):")
+                    _executar_ops_django_sync(_multi)
+                elif isinstance(extra, dict) and extra.get('_codigo') == 'COMPLEMENTOS':
+                    lista = extra.get('lista', [])
+                    with _automacoes_lock:
+                        _automacoes_pap_ativas[sessao_id] = {'automacao': automacao, 'phase': 'viabilidade_complemento', 'bo_usuario_id': bo_id, 'telefone': telefone, 'cmd_queue': ctx.get('cmd_queue') or cmd_queue}
+                    def _comp():
+                        sess = SessaoWhatsapp.objects.get(id=sessao_id)
+                        sess.etapa = 'venda_selecionar_complemento'
+                        sess.dados_temp = {**dados, 'viabilidade_lista_complementos': lista}
+                        sess.save()
+                        linha = "\n".join(f"  {p['indice']} - {p['texto']}" for p in lista)
+                        WhatsAppService().enviar_mensagem_texto(telefone, f"📋 *Complementos:*\n\n{linha}\n\nDigite *0* ou *SEM COMPLEMENTO*, ou o número do complemento:")
+                    _executar_ops_django_sync(_comp)
+                elif extra == "POSSE_ENCONTRADA":
+                    with _automacoes_lock:
+                        _automacoes_pap_ativas[sessao_id] = {'automacao': automacao, 'phase': 'viabilidade_posse', 'bo_usuario_id': bo_id, 'telefone': telefone, 'cmd_queue': ctx.get('cmd_queue') or cmd_queue}
+                    def _posse():
+                        sess = SessaoWhatsapp.objects.get(id=sessao_id)
+                        sess.etapa = 'venda_posse_consultar_outro'
+                        sess.dados_temp = dados
+                        sess.save()
+                        WhatsAppService().enviar_mensagem_texto(telefone, msg + "\n\nDigite outro *CEP* ou *CONCLUIR*:")
+                    _executar_ops_django_sync(_posse)
+                elif extra == "INDISPONIVEL_TECNICO":
+                    with _automacoes_lock:
+                        _automacoes_pap_ativas[sessao_id] = {'automacao': automacao, 'phase': 'viabilidade_indisponivel', 'bo_usuario_id': bo_id, 'telefone': telefone, 'cmd_queue': ctx.get('cmd_queue') or cmd_queue}
+                    def _indisp():
+                        sess = SessaoWhatsapp.objects.get(id=sessao_id)
+                        sess.etapa = 'venda_indisponivel_voltar'
+                        sess.dados_temp = dados
+                        sess.save()
+                        WhatsAppService().enviar_mensagem_texto(telefone, msg + "\n\nDigite outro *CEP* ou *CONCLUIR*:")
+                    _executar_ops_django_sync(_indisp)
+                elif msg == "PAP_ERRO_PORTAL_NIO":
+                    automacao._fechar_sessao()
+                    def _ops_portal():
+                        liberar_bo(bo_id, telefone)
+                        sess = SessaoWhatsapp.objects.get(id=sessao_id)
+                        sess.etapa = 'inicial'
+                        sess.dados_temp = {}
+                        sess.save()
+                        WhatsAppService().enviar_mensagem_texto(
+                            telefone,
+                            "⚠️ O portal do PAP está com problemas no momento. Por favor, abra um chamado na *Nio* para que possamos verificar.\n\nDigite *VENDER* para tentar novamente mais tarde."
+                        )
+                    _executar_ops_django_sync(_ops_portal)
+                elif sucesso:
+                    # Viabilidade realmente concluída (endereço único ou já escolhido)
+                    with _automacoes_lock:
+                        if sessao_id in _automacoes_pap_ativas:
+                            _automacoes_pap_ativas[sessao_id]['dados'] = dados
+                    protocolo = automacao.dados_pedido.get('protocolo', '')
+                    msg_viab = "✅ Endereço disponível para instalação!"
+                    if protocolo:
+                        msg_viab += f"\n📋 Protocolo: {protocolo}"
+                    msg_viab += "\n\n📋 *ETAPA 2: CLIENTE*\n\nDigite o *CPF* do cliente:"
+                    def _ok_viab():
+                        sess = SessaoWhatsapp.objects.get(id=sessao_id)
+                        try:
+                            from crm_app.funil_venda_wpp_service import funil_registrar_protocolo
+                            funil_registrar_protocolo(sess, protocolo or '')
+                        except Exception:
+                            pass
+                        d_v = dict(sess.dados_temp or {})
+                        d_v.pop('pap_replay_endereco_idx', None)
+                        d_v.pop('pap_replay_complemento_escolha', None)
+                        sess.dados_temp = d_v
+                        sess.etapa = 'venda_cpf'
+                        sess.save()
+                        WhatsAppService().enviar_mensagem_texto(telefone, msg_viab)
+                    _executar_ops_django_sync(_ok_viab)
+                else:
+                    automacao._fechar_sessao()
+                    def _indisp_fim():
+                        liberar_bo(bo_id, telefone)
+                        sess = SessaoWhatsapp.objects.get(id=sessao_id)
+                        sess.etapa = 'inicial'
+                        sess.dados_temp = {}
+                        sess.save()
+                        WhatsAppService().enviar_mensagem_texto(telefone, f"❌ Endereço indisponível. {msg}\n\nDigite *VENDER* para tentar novamente.")
+                    _executar_ops_django_sync(_indisp_fim)
+                continue
+
+            if action == 'etapa3':
+                cpf = cmd.get('cpf', '')
+                sucesso, msg, _ = automacao.etapa3_cadastro_cliente(cpf)
+                def _sync_etapa3():
+                    sess = SessaoWhatsapp.objects.get(id=sessao_id)
+                    if sucesso:
+                        dados = sess.dados_temp or {}
+                        dados['cpf_cliente'] = cpf
+                        sess.etapa = 'venda_celular'
+                        sess.dados_temp = dados
+                        sess.save()
+                        try:
+                            from crm_app.funil_venda_wpp_service import funil_registrar_evento_sessao
+                            funil_registrar_evento_sessao(sess, 'venda_cpf', {'cpf_cliente': cpf})
+                        except Exception:
+                            pass
+                        with _automacoes_lock:
+                            if sessao_id in _automacoes_pap_ativas:
+                                _automacoes_pap_ativas[sessao_id]['dados'] = dados
+                        WhatsAppService().enviar_mensagem_texto(
+                            telefone,
+                            f"✅ {msg}\n\n📱 *ETAPA 3: CONTATO*\n\nDigite o *celular principal* do cliente (com DDD):"
+                        )
+                    else:
+                        if msg == "PAP_ERRO_PORTAL_NIO":
+                            _encerrar_automacao_pap(sessao_id, (sess.dados_temp or {}).get('bo_usuario_id'), telefone)
+                            sess.etapa = 'inicial'
+                            sess.dados_temp = {}
+                            sess.save()
+                            WhatsAppService().enviar_mensagem_texto(
+                                telefone,
+                                "⚠️ O portal do PAP está com problemas no momento. Por favor, abra um chamado na *Nio* para que possamos verificar.\n\nDigite *VENDER* para tentar novamente mais tarde."
+                            )
+                        else:
+                            WhatsAppService().enviar_mensagem_texto(
+                                telefone,
+                                f"❌ Cadastro: {msg}\n\nDigite outro CPF ou *CANCELAR*."
+                            )
+                _executar_ops_django_sync(_sync_etapa3)
+            elif action == 'etapa4':
+                celular = cmd.get('celular', '')
+                email = cmd.get('email', '')
+                celular_sec = cmd.get('celular_sec') or None
+                sucesso, msg, resultado_credito, _ = automacao.etapa4_contato(celular, email, celular_secundario=celular_sec)
+                def _sync_etapa4():
+                    sess = SessaoWhatsapp.objects.get(id=sessao_id)
+                    dados = sess.dados_temp or {}
+                    dados['email'] = email
+                    if resultado_credito:
+                        dados['resultado_credito'] = resultado_credito
+                    try:
+                        from crm_app.funil_venda_wpp_service import funil_registrar_credito
+                        if resultado_credito:
+                            funil_registrar_credito(sess, resultado_credito)
+                    except Exception:
+                        pass
+                    with _automacoes_lock:
+                        if sessao_id in _automacoes_pap_ativas:
+                            _automacoes_pap_ativas[sessao_id]['dados'] = dados
+                    if not sucesso:
+                        if msg in ("TELEFONE_REJEITADO", "CELULAR_INVALIDO"):
+                            rejeitados = list(dados.get('celulares_rejeitados') or [])
+                            # Apenas o número que estava como principal é marcado como recusado (o secundário pode ser usado como novo principal)
+                            cel_principal_dig = _normalizar_celular_digitos(dados.get('celular', ''))
+                            if cel_principal_dig and cel_principal_dig not in rejeitados:
+                                rejeitados.append(cel_principal_dig)
+                            dados['celulares_rejeitados'] = rejeitados
+                            dados['celular'] = ''
+                            dados['celular_sec'] = ''
+                            dados['email'] = ''
+                            sess.etapa = 'venda_celular'
+                            sess.dados_temp = dados
+                            sess.save()
+                            WhatsAppService().enviar_mensagem_texto(
+                                telefone,
+                                "⚠️ O número excede repetições ou é inválido. Vamos recomeçar os dados de contato.\n\n"
+                                "Digite o *celular principal* do cliente (com DDD):"
+                            )
+                        elif msg in ("EMAIL_REJEITADO", "EMAIL_INVALIDO"):
+                            sess.etapa = 'venda_corrigir_email'
+                            sess.dados_temp = dados
+                            sess.save()
+                            WhatsAppService().enviar_mensagem_texto(telefone, "⚠️ E-mail já usado ou inválido. Digite outro e-mail:")
+                        elif msg == "CREDITO_NEGADO":
+                            sess.etapa = 'venda_corrigir_cpf'
+                            sess.dados_temp = dados
+                            sess.save()
+                            WhatsAppService().enviar_mensagem_texto(telefone, "❌ Crédito negado para este CPF.\n\nDigite outro CPF para tentar, ou *CANCELAR*:")
+                        elif msg == "PAP_ERRO_PORTAL_NIO":
+                            _encerrar_automacao_pap(sessao_id, dados.get('bo_usuario_id'), telefone)
+                            sess.etapa = 'inicial'
+                            sess.dados_temp = {}
+                            sess.save()
+                            WhatsAppService().enviar_mensagem_texto(
+                                telefone,
+                                "⚠️ O portal do PAP está com problemas no momento. Por favor, abra um chamado na *Nio* para que possamos verificar.\n\nDigite *VENDER* para tentar novamente mais tarde."
+                            )
+                        else:
+                            WhatsAppService().enviar_mensagem_texto(telefone, f"❌ {msg}\n\nDigite *CANCELAR* para sair.")
+                    else:
+                        dados.pop('celulares_rejeitados', None)
+                        sess.etapa = 'venda_forma_pagamento'
+                        sess.dados_temp = dados
+                        sess.save()
+                        texto_formas, _ = _texto_formas_pagamento_por_credito(dados.get('resultado_credito', ''))
+                        WhatsAppService().enviar_mensagem_texto(telefone, "✅ Crédito aprovado!\n\n" + texto_formas)
+                _executar_ops_django_sync(_sync_etapa4)
+            elif action == 'etapa5_forma':
+                forma = cmd.get('forma', 'boleto')
+                sucesso, msg = automacao.etapa5_selecionar_forma_pagamento(forma)
+                def _sync_etapa5_forma():
+                    sess = SessaoWhatsapp.objects.get(id=sessao_id)
+                    dados = sess.dados_temp or {}
+                    dados['forma_pagamento'] = forma
+                    with _automacoes_lock:
+                        if sessao_id in _automacoes_pap_ativas:
+                            _automacoes_pap_ativas[sessao_id]['dados'] = dados
+                    if not sucesso:
+                        WhatsAppService().enviar_mensagem_texto(telefone, f"❌ Forma de pagamento: {msg}\n\nDigite 1, 2 ou 3:")
+                    else:
+                        if forma == 'debito':
+                            sess.etapa = 'venda_debito_banco'
+                            sess.dados_temp = dados
+                            sess.save()
+                            WhatsAppService().enviar_mensagem_texto(
+                                telefone,
+                                "✅ Pagamento: *Débito em Conta*\n\n"
+                                "🏦 Banco: 1=Itaú 2=Banrisul 3=Santander 4=BB 5=Bradesco 6=Nubank\n\nDigite o número do banco:"
+                            )
+                        else:
+                            sess.etapa = 'venda_plano'
+                            sess.dados_temp = dados
+                            sess.save()
+                            forma_nome = {'boleto': 'Boleto', 'cartao': 'Cartão de Crédito'}
+                            texto_planos = _texto_etapa5_planos(forma or '')
+                            msg_etapa5 = f"✅ Pagamento: *{forma_nome.get(forma, forma)}*\n\n{texto_planos}"
+                            worker_t0 = cmd.get('worker_t0')
+                            if worker_t0 is not None:
+                                msg_etapa5 += "\n\n⏱ _%.1fs_" % round(time.monotonic() - worker_t0, 1)
+                            WhatsAppService().enviar_mensagem_texto(telefone, msg_etapa5)
+                _executar_ops_django_sync(_sync_etapa5_forma)
+            elif action == 'etapa5_debito':
+                sucesso, msg = automacao.etapa5_preencher_debito(
+                    cmd.get('banco', ''), cmd.get('agencia', ''),
+                    cmd.get('conta', ''), cmd.get('digito', ''),
+                )
+                def _sync_etapa5_debito():
+                    sess = SessaoWhatsapp.objects.get(id=sessao_id)
+                    dados = sess.dados_temp or {}
+                    with _automacoes_lock:
+                        if sessao_id in _automacoes_pap_ativas:
+                            _automacoes_pap_ativas[sessao_id]['dados'] = dados
+                    if not sucesso:
+                        WhatsAppService().enviar_mensagem_texto(telefone, f"❌ Débito: {msg}\n\nDigite novamente o dígito:")
+                    else:
+                        sess.etapa = 'venda_plano'
+                        sess.save()
+                        WhatsAppService().enviar_mensagem_texto(
+                            telefone,
+                            "✅ Débito preenchido!\n\n" + _texto_etapa5_planos('debito')
+                        )
+                _executar_ops_django_sync(_sync_etapa5_debito)
+            elif action == 'etapa5_plano':
+                plano = cmd.get('plano', '500mega')
+                sucesso, msg = automacao.etapa5_selecionar_plano_com_validacao(plano)
+                def _sync_etapa5_plano():
+                    sess = SessaoWhatsapp.objects.get(id=sessao_id)
+                    dados = sess.dados_temp or {}
+                    dados['plano'] = plano
+                    with _automacoes_lock:
+                        if sessao_id in _automacoes_pap_ativas:
+                            _automacoes_pap_ativas[sessao_id]['dados'] = dados
+                    if not sucesso:
+                        WhatsAppService().enviar_mensagem_texto(telefone, f"❌ Plano: {msg}\n\nDigite 1, 2 ou 3:")
+                    else:
+                        sess.etapa = 'venda_fixo'
+                        sess.dados_temp = dados
+                        sess.save()
+                        WhatsAppService().enviar_mensagem_texto(telefone, "✅ Plano selecionado!\n\n📞 Tem *Fixo* (R$ 30/mês)?\n\n1️⃣ Sim\n2️⃣ Não\n\nDigite o número:")
+                _executar_ops_django_sync(_sync_etapa5_plano)
+            elif action == 'etapa5_fixo':
+                tem_fixo = cmd.get('tem_fixo', False)
+                sucesso, msg = automacao.etapa5_selecionar_fixo(tem_fixo)
+                def _sync_etapa5_fixo():
+                    sess = SessaoWhatsapp.objects.get(id=sessao_id)
+                    dados = sess.dados_temp or {}
+                    dados['tem_fixo'] = tem_fixo
+                    with _automacoes_lock:
+                        if sessao_id in _automacoes_pap_ativas:
+                            _automacoes_pap_ativas[sessao_id]['dados'] = dados
+                    if not sucesso:
+                        WhatsAppService().enviar_mensagem_texto(telefone, f"❌ Fixo: {msg}\n\nDigite 1 ou 2:")
+                    else:
+                        if tem_fixo:
+                            sess.etapa = 'venda_fixo_portabilidade'
+                        else:
+                            sess.etapa = 'venda_streaming'
+                        sess.dados_temp = dados
+                        sess.save()
+                        if tem_fixo:
+                            WhatsAppService().enviar_mensagem_texto(
+                                telefone,
+                                "✅ Fixo selecionado no PAP!\n\n"
+                                "📞 *Portabilidade do fixo*\n\n"
+                                "O cliente deseja *portar* o número fixo de outra operadora?\n\n"
+                                "1️⃣ Sim\n"
+                                "2️⃣ Não\n\n"
+                                "Digite o número:",
+                            )
+                        else:
+                            WhatsAppService().enviar_mensagem_texto(
+                                telefone,
+                                "✅ Fixo registrado!\n\n📺 Quer *Streaming*?\n\n1️⃣ Sim\n2️⃣ Não\n\nDigite o número:",
+                            )
+                _executar_ops_django_sync(_sync_etapa5_fixo)
+            elif action == 'etapa5_fixo_portabilidade':
+                quer = cmd.get('quer_portabilidade', False)
+                numero = cmd.get('numero_port', '') or ''
+                operadora = cmd.get('operadora_texto', '') or ''
+                sucesso, msg = automacao.etapa5_fixo_finalizar_portabilidade(quer, numero, operadora)
+
+                def _sync_etapa5_fixo_port():
+                    sess = SessaoWhatsapp.objects.get(id=sessao_id)
+                    dados = sess.dados_temp or {}
+                    dados['fixo_portabilidade'] = quer
+                    if quer:
+                        dados['fixo_portabilidade_numero'] = numero
+                        dados['fixo_portabilidade_operadora'] = operadora
+                    with _automacoes_lock:
+                        if sessao_id in _automacoes_pap_ativas:
+                            _automacoes_pap_ativas[sessao_id]['dados'] = dados
+                    if not sucesso:
+                        WhatsAppService().enviar_mensagem_texto(
+                            telefone,
+                            f"❌ Portabilidade/Salvar fixo: {msg}\n\n"
+                            "Verifique os dados ou tente de novo.",
+                        )
+                    else:
+                        sess.etapa = 'venda_streaming'
+                        sess.dados_temp = dados
+                        sess.save()
+                        WhatsAppService().enviar_mensagem_texto(
+                            telefone,
+                            "✅ Fixo e portabilidade registrados!\n\n"
+                            "📺 Quer *Streaming*?\n\n"
+                            "1️⃣ Sim\n"
+                            "2️⃣ Não\n\n"
+                            "Digite o número:",
+                        )
+
+                _executar_ops_django_sync(_sync_etapa5_fixo_port)
+            elif action == 'etapa5_streaming_avancar':
+                tem_stream = cmd.get('tem_streaming', False)
+                streaming_opcoes = cmd.get('streaming_opcoes', '')
+                plano = cmd.get('plano', '500mega')
+                def _get_sess_dados():
+                    s = SessaoWhatsapp.objects.get(id=sessao_id)
+                    return s, s.dados_temp or {}
+                sess, dados = _run_sync_returning(_get_sess_dados)
+                dados['tem_streaming'] = tem_stream
+                dados['streaming_opcoes'] = streaming_opcoes
+                sucesso, msg = automacao.etapa5_selecionar_streaming(tem_stream, streaming_opcoes, plano)
+                if not sucesso:
+                    def _sync_streaming_err():
+                        WhatsAppService().enviar_mensagem_texto(telefone, f"❌ Streaming: {msg}\n\nDigite 1 ou 2:")
+                    _executar_ops_django_sync(_sync_streaming_err)
+                else:
+                    sucesso2, msg2 = automacao.etapa5_clicar_avancar()
+                    if not sucesso2:
+                        _encerrar_automacao_pap(sessao_id, dados.get('bo_usuario_id'), telefone)
+                        def _sync_avancar_err():
+                            s = SessaoWhatsapp.objects.get(id=sessao_id)
+                            s.etapa = 'inicial'
+                            s.dados_temp = {}
+                            s.save()
+                            WhatsAppService().enviar_mensagem_texto(telefone, f"❌ Erro ao avançar: {msg2}\n\nDigite *VENDER* para tentar novamente.")
+                        _executar_ops_django_sync(_sync_avancar_err)
+                    else:
+                        def enviar(m):
+                            def _():
+                                try:
+                                    WhatsAppService().enviar_mensagem_texto(telefone, m)
+                                except Exception as e:
+                                    logger.error(f"[VENDA PAP] Erro ao enviar: {e}")
+                            _executar_ops_django_sync(_)
+                        def resetar():
+                            def _():
+                                try:
+                                    s = SessaoWhatsapp.objects.get(id=sessao_id)
+                                    s.etapa = 'inicial'
+                                    s.dados_temp = {}
+                                    s.save()
+                                except Exception:
+                                    pass
+                                from crm_app.pool_bo_pap import liberar_bo
+                                liberar_bo(dados.get('bo_usuario_id'), telefone)
+                            _executar_ops_django_sync(_)
+                        _executar_venda_pap_etapa6_em_diante(
+                            telefone, sessao_id, dados, automacao,
+                            ctx.get('vendedor_matricula') or dados.get('matricula_pap'),
+                            ctx.get('vendedor_id') or dados.get('vendedor_id'),
+                            ctx.get('vendedor_nome') or dados.get('vendedor_nome', ''),
+                            dados.get('bo_usuario_id'),
+                            enviar, resetar,
+                        )
+            elif action == 'selecionar_endereco':
+                idx = cmd.get('idx', 1)
+                cep, numero, ref = cmd.get('cep', ''), cmd.get('numero', ''), cmd.get('referencia', '')
+                sucesso, msg = automacao.etapa2_selecionar_endereco_instalacao(idx)
+                dados = _run_sync_returning(lambda: (SessaoWhatsapp.objects.get(id=sessao_id).dados_temp or {}))
+                if not sucesso:
+                    def _sync_sel_err():
+                        WhatsAppService().enviar_mensagem_texto(telefone, f"❌ {msg}\n\nDigite outro número ou *CANCELAR*.")
+                    _executar_ops_django_sync(_sync_sel_err)
+                else:
+                    sucesso2, msg2, extra2 = automacao.etapa2_preencher_referencia_e_continuar(cep, numero, ref)
+                    # Encerrar automação no worker thread (não dentro do sync) para evitar "Cannot switch to a different thread"
+                    if not sucesso2 and extra2 != "POSSE_ENCONTRADA" and extra2 != "INDISPONIVEL_TECNICO":
+                        _encerrar_automacao_pap(sessao_id, dados.get('bo_usuario_id'), telefone)
+                    worker_t0 = cmd.get('worker_t0')
+                    def _sync_sel_resposta():
+                        import time
+                        sess = SessaoWhatsapp.objects.get(id=sessao_id)
+                        if not sucesso2:
+                            if extra2 == "POSSE_ENCONTRADA":
+                                sess.etapa = 'venda_posse_consultar_outro'
+                                sess.save()
+                                WhatsAppService().enviar_mensagem_texto(telefone, msg2 + "\n\nDigite outro *CEP* (8 dígitos) ou *CONCLUIR* para sair.")
+                            elif extra2 == "INDISPONIVEL_TECNICO":
+                                sess.etapa = 'venda_indisponivel_voltar'
+                                sess.save()
+                                WhatsAppService().enviar_mensagem_texto(telefone, msg2 + "\n\nDigite outro *CEP* (8 dígitos) ou *CONCLUIR* para sair.")
+                            else:
+                                sess.etapa = 'inicial'
+                                sess.dados_temp = {}
+                                sess.save()
+                                WhatsAppService().enviar_mensagem_texto(telefone, f"❌ {msg2}\n\nDigite *VENDER* para tentar novamente.")
+                        elif isinstance(extra2, dict) and extra2.get('_codigo') == 'COMPLEMENTOS':
+                            with _automacoes_lock:
+                                ctx_up = _automacoes_pap_ativas.get(sessao_id) or {}
+                                ctx_up['phase'] = 'viabilidade_complemento'
+                                ctx_up['dados'] = dados
+                                ctx_up['cmd_queue'] = cmd_queue
+                                _automacoes_pap_ativas[sessao_id] = ctx_up
+                            lista = extra2.get('lista', [])
+                            sess.etapa = 'venda_selecionar_complemento'
+                            sess.dados_temp = {
+                                **dados,
+                                'viabilidade_lista_complementos': lista,
+                                'pap_replay_endereco_idx': cmd.get('idx', dados.get('pap_replay_endereco_idx')),
+                            }
+                            sess.save()
+                            linha = "\n".join(f"  {p['indice']} - {p['texto']}" for p in lista)
+                            WhatsAppService().enviar_mensagem_texto(telefone, f"📋 *Complementos encontrados:*\n\n{linha}\n\nDigite *0* ou *SEM COMPLEMENTO* se não tiver, ou o *número* do complemento (ex: 1, 2, 3):")
+                        else:
+                            dados_sel = {**dados, 'pap_replay_endereco_idx': cmd.get('idx', 1)}
+                            with _automacoes_lock:
+                                _automacoes_pap_ativas[sessao_id] = {
+                                    'automacao': automacao, 'phase': 'venda',
+                                    'dados': dados_sel, 'bo_usuario_id': dados_sel.get('bo_usuario_id'), 'telefone': telefone,
+                                    'vendedor_id': dados_sel.get('vendedor_id'), 'vendedor_matricula': dados_sel.get('matricula_pap'),
+                                    'vendedor_nome': dados_sel.get('vendedor_nome', ''), 'cmd_queue': cmd_queue,
+                                }
+                            sess.etapa = 'venda_cpf'
+                            sess.dados_temp = dados_sel
+                            sess.save()
+                            protocolo = automacao.dados_pedido.get('protocolo', '')
+                            msg_ok = "✅ Endereço disponível!" + (f"\n📋 Protocolo: {protocolo}" if protocolo else "")
+                            elapsed = (time.monotonic() - worker_t0) if worker_t0 is not None else 0
+                            msg_ok += "\n\n⏱ _%.1fs_" % round(elapsed, 1)
+                            WhatsAppService().enviar_mensagem_texto(telefone, msg_ok + "\n\n📋 *ETAPA 2: CLIENTE*\n\nDigite o *CPF* do cliente:")
+                    _executar_ops_django_sync(_sync_sel_resposta)
+            elif action == 'modal_posse_voltar':
+                cep_novo = cmd.get('cep_novo', '')
+                automacao.etapa2_modal_posse_clicar_consultar_outro()
+                def _sync_modal_posse():
+                    sess = SessaoWhatsapp.objects.get(id=sessao_id)
+                    dados = sess.dados_temp or {}
+                    dados['cep'] = cep_novo
+                    sess.etapa = 'venda_numero'
+                    sess.dados_temp = dados
+                    sess.save()
+                    with _automacoes_lock:
+                        if sessao_id in _automacoes_pap_ativas:
+                            _automacoes_pap_ativas[sessao_id]['dados'] = dados
+                    WhatsAppService().enviar_mensagem_texto(telefone, f"✅ CEP: *{cep_novo}*\n\nDigite o *número* do endereço:\n(ou digite *SN* se não houver número)")
+                _executar_ops_django_sync(_sync_modal_posse)
+            elif action == 'modal_indisponivel_voltar':
+                cep_novo = cmd.get('cep_novo', '')
+                automacao.etapa2_modal_indisponivel_clicar_voltar()
+                def _sync_modal_indisp():
+                    sess = SessaoWhatsapp.objects.get(id=sessao_id)
+                    dados = sess.dados_temp or {}
+                    dados['cep'] = cep_novo
+                    sess.etapa = 'venda_numero'
+                    sess.dados_temp = dados
+                    sess.save()
+                    with _automacoes_lock:
+                        if sessao_id in _automacoes_pap_ativas:
+                            _automacoes_pap_ativas[sessao_id]['dados'] = dados
+                    WhatsAppService().enviar_mensagem_texto(telefone, f"✅ CEP: *{cep_novo}*\n\nDigite o *número* do endereço:\n(ou digite *SN* se não houver número)")
+                _executar_ops_django_sync(_sync_modal_indisp)
+            elif action == 'selecionar_complemento':
+                escolha = cmd.get('escolha', '')  # '0' ou 'sem' ou número
+                cep, numero = cmd.get('cep', ''), cmd.get('numero', '')
+                dados = _run_sync_returning(lambda: (SessaoWhatsapp.objects.get(id=sessao_id).dados_temp or {}))
+                if escolha.upper() in ("0", "SEM", "SEM COMPLEMENTO", "NAO", "NÃO", "N"):
+                    sucesso, msg = automacao.etapa2_selecionar_sem_complemento()
+                elif escolha.isdigit():
+                    sucesso, msg = automacao.etapa2_selecionar_complemento(int(escolha))
+                else:
+                    sucesso, msg = False, "Opção inválida"
+                if not sucesso:
+                    def _sync_comp_err():
+                        lista = dados.get('viabilidade_lista_complementos', [])
+                        linha = "\n".join(f"  {p['indice']} - {p['texto']}" for p in lista)
+                        WhatsAppService().enviar_mensagem_texto(telefone, f"❌ {msg}\n\nDigite *0* ou *SEM COMPLEMENTO*, ou o número (ex: 1)\n\n{linha}")
+                    _executar_ops_django_sync(_sync_comp_err)
+                else:
+                    sucesso2, msg2, extra2 = automacao.etapa2_clicar_avancar_apos_complemento(cep, numero)
+                    if not sucesso2 and extra2 != "POSSE_ENCONTRADA" and extra2 != "INDISPONIVEL_TECNICO":
+                        _encerrar_automacao_pap(sessao_id, dados.get('bo_usuario_id'), telefone)
+                    def _sync_comp_resposta():
+                        sess = SessaoWhatsapp.objects.get(id=sessao_id)
+                        if not sucesso2:
+                            if extra2 == "POSSE_ENCONTRADA":
+                                sess.etapa = 'venda_posse_consultar_outro'
+                                sess.save()
+                                WhatsAppService().enviar_mensagem_texto(telefone, msg2 + "\n\nDigite outro *CEP* (8 dígitos) ou *CONCLUIR* para sair.")
+                            elif extra2 == "INDISPONIVEL_TECNICO":
+                                sess.etapa = 'venda_indisponivel_voltar'
+                                sess.save()
+                                WhatsAppService().enviar_mensagem_texto(telefone, msg2 + "\n\nDigite outro *CEP* (8 dígitos) ou *CONCLUIR* para sair.")
+                            else:
+                                sess.etapa = 'inicial'
+                                sess.dados_temp = {}
+                                sess.save()
+                                WhatsAppService().enviar_mensagem_texto(telefone, f"❌ {msg2}\n\nDigite *VENDER* para tentar novamente.")
+                        else:
+                            dados_comp = {**dados, 'pap_replay_complemento_escolha': (escolha or '').strip()}
+                            with _automacoes_lock:
+                                _automacoes_pap_ativas[sessao_id] = {
+                                    'automacao': automacao, 'phase': 'venda',
+                                    'dados': dados_comp, 'bo_usuario_id': dados_comp.get('bo_usuario_id'), 'telefone': telefone,
+                                    'vendedor_id': dados_comp.get('vendedor_id'), 'vendedor_matricula': dados_comp.get('matricula_pap'),
+                                    'vendedor_nome': dados_comp.get('vendedor_nome', ''), 'cmd_queue': cmd_queue,
+                                }
+                            sess.etapa = 'venda_cpf'
+                            sess.dados_temp = dados_comp
+                            sess.save()
+                            protocolo = automacao.dados_pedido.get('protocolo', '')
+                            msg_ok = "✅ Endereço disponível!" + (f"\n📋 Protocolo: {protocolo}" if protocolo else "")
+                            worker_t0 = cmd.get('worker_t0')
+                            if worker_t0 is not None:
+                                import time
+                                elapsed = time.monotonic() - worker_t0
+                                msg_ok += "\n\n⏱ _%.1fs_" % round(elapsed, 1)
+                            WhatsAppService().enviar_mensagem_texto(telefone, msg_ok + "\n\n📋 *ETAPA 2: CLIENTE*\n\nDigite o *CPF* do cliente:")
+                    _executar_ops_django_sync(_sync_comp_resposta)
+        except Exception as e:
+            logger.exception(f"[PAP Worker] Erro ao processar comando: {e}")
+            err_msg = str(e)
+            retry_count = cmd.get('_retry_count', 0)
+            if retry_count < 1:
+                try:
+                    cmd_retry = {**cmd, '_retry_count': retry_count + 1}
+                    cmd_queue.put(cmd_retry)
+                    logger.info("[PAP Worker] Repetindo comando automaticamente (tentativa %s)", retry_count + 2)
+                except Exception:
+                    pass
+                else:
+                    continue
+            def _sync_send_error():
+                try:
+                    from crm_app.models import SessaoWhatsapp
+                    sess = SessaoWhatsapp.objects.get(id=sessao_id)
+                    d = dict(sess.dados_temp or {})
+                    d['_ultimo_cmd_erro'] = cmd
+                    sess.dados_temp = d
+                    sess.etapa = 'venda_erro_retry'
+                    sess.save()
+                    with _automacoes_lock:
+                        if sessao_id in _automacoes_pap_ativas:
+                            _automacoes_pap_ativas[sessao_id]['dados'] = d
+                    err_str = err_msg.lower()
+                    if "timeout" in err_str or "timed out" in err_str:
+                        msg_erro = (
+                            "⏱ O site está demorando para responder na etapa atual.\n\n"
+                            "Seus dados foram salvos. Digite *REPETIR* para tentar novamente ou *CANCELAR* para sair."
+                        )
+                    else:
+                        msg_erro = (
+                            f"❌ Ocorreu um erro: {err_msg}\n\n"
+                            "Seus dados foram salvos. Digite *REPETIR* para tentar a última etapa novamente ou *CANCELAR* para sair."
+                        )
+                    WhatsAppService().enviar_mensagem_texto(telefone, msg_erro)
+                except Exception as sync_err:
+                    logger.warning("[PAP Worker] Erro ao salvar sessão/notificar: %s", sync_err)
+                    try:
+                        WhatsAppService().enviar_mensagem_texto(
+                            telefone,
+                            f"❌ Erro: {err_msg}\n\nDigite *VENDER* para tentar novamente."
+                        )
+                    except Exception:
+                        pass
+            try:
+                _executar_ops_django_sync(_sync_send_error)
+            except Exception:
+                pass
+
+
 def _processar_etapa_venda(telefone: str, mensagem: str, sessao, etapa: str, webhook_t0=None) -> str:
     """
     Processa as etapas do fluxo de venda.
@@ -3549,759 +4320,6 @@ def _processar_etapa_venda(telefone: str, mensagem: str, sessao, etapa: str, web
     
     # --- ETAPA: Confirmar matrícula ---
     if etapa == 'venda_confirmar_matricula':
-        # Helpers PAP worker (usados pela thread SIM e por venda_referencia); definidos aqui para a thread enxergar _pap_worker_loop
-        from crm_app.whatsapp_service import WhatsAppService
-        def _executar_ops_django_sync(func):
-            """Executa operações Django em thread limpa (evita SynchronousOnlyOperation após Playwright)."""
-            q = queue.Queue()
-            def run():
-                try:
-                    import django.db
-                    django.db.close_old_connections()
-                    func()
-                    q.put(None)
-                except Exception as e:
-                    q.put(e)
-            t = threading.Thread(target=run)
-            t.start()
-            t.join(timeout=60)
-            if not q.empty():
-                exc = q.get()
-                if exc:
-                    raise exc
-
-        def _run_sync_returning(callable):
-            """Executa callable em thread e retorna o valor (para leituras Django no PAP worker)."""
-            result = [None]
-            exc_holder = [None]
-            def run():
-                try:
-                    import django.db
-                    django.db.close_old_connections()
-                    result[0] = callable()
-                except Exception as e:
-                    exc_holder[0] = e
-            t = threading.Thread(target=run)
-            t.start()
-            t.join(timeout=60)
-            if exc_holder[0]:
-                raise exc_holder[0]
-            return result[0]
-
-        def _pap_worker_loop(cmd_queue, sessao_id, telefone, bo_id):
-            """Loop do worker: processa comandos na mesma thread da automação (evita 'cannot switch to different thread')."""
-            from crm_app.models import SessaoWhatsapp
-            from crm_app.pool_bo_pap import liberar_bo
-            while True:
-                try:
-                    with _automacoes_lock:
-                        ctx = _automacoes_pap_ativas.get(sessao_id)
-                    if not ctx:
-                        break
-                    now_ts = time.monotonic()
-                    deadline = ctx.get('session_deadline')
-                    if deadline is None:
-                        deadline = now_ts + SESSION_TIMEOUT_SECONDS
-                        with _automacoes_lock:
-                            if sessao_id in _automacoes_pap_ativas:
-                                _automacoes_pap_ativas[sessao_id]['session_deadline'] = deadline
-                    remaining = max(0, deadline - now_ts)
-                    if remaining <= 0:
-                        logger.info("[VENDER] Sessão encerrada por tempo (10 min sem comando ou limite de prorrogação)")
-                        break
-                    cmd = cmd_queue.get(timeout=min(60, remaining))
-                except queue.Empty:
-                    continue
-                if cmd.get('action') == 'STOP':
-                    break
-                if cmd.get('action') == 'ESTENDER':
-                    with _automacoes_lock:
-                        ctx = _automacoes_pap_ativas.get(sessao_id)
-                    if not ctx:
-                        break
-                    ext = ctx.get('extension_count', 0)
-                    if ext >= MAX_EXTEND_SESSION_COUNT:
-                        def _msg_limite():
-                            WhatsAppService().enviar_mensagem_texto(
-                                telefone,
-                                "⚠️ Limite de prorrogações atingido (máx. %d). Continue o atendimento ou digite *CANCELAR*."
-                                % MAX_EXTEND_SESSION_COUNT,
-                            )
-                        _executar_ops_django_sync(_msg_limite)
-                    else:
-                        with _automacoes_lock:
-                            if sessao_id in _automacoes_pap_ativas:
-                                _automacoes_pap_ativas[sessao_id]['extension_count'] = ext + 1
-                                _automacoes_pap_ativas[sessao_id]['session_deadline'] = time.monotonic() + (EXTEND_SESSION_MINUTES * 60)
-                        restantes = MAX_EXTEND_SESSION_COUNT - ext - 1
-                        def _msg_ok():
-                            WhatsAppService().enviar_mensagem_texto(
-                                telefone,
-                                "⏱ Tempo *estendido* em mais %d min. Você pode prorrogar mais %d vez(es)."
-                                % (EXTEND_SESSION_MINUTES, restantes),
-                            )
-                        _executar_ops_django_sync(_msg_ok)
-                    continue
-                try:
-                    with _automacoes_lock:
-                        ctx = _automacoes_pap_ativas.get(sessao_id)
-                    if not ctx:
-                        break
-                    automacao = ctx['automacao']
-                    dados = ctx.get('dados', {})
-                    action = cmd.get('action')
-
-                    matricula_replay = (
-                        ctx.get('vendedor_matricula')
-                        or (dados or {}).get('matricula_pap')
-                        or ''
-                    )
-                    if matricula_replay:
-                        etapa_wpp_cur = _run_sync_returning(
-                            lambda: (SessaoWhatsapp.objects.get(id=sessao_id).etapa or '')
-                        )
-                        dados_merge = {**(ctx.get('dados') or {}), **(dados or {})}
-                        ok_rec, msg_rec = automacao.tentar_recuperar_portal_reset_etapa1(
-                            dados_merge, str(matricula_replay), etapa_wpp_cur or ''
-                        )
-                        if not ok_rec:
-                            def _sync_recuperacao_falhou():
-                                sess = SessaoWhatsapp.objects.get(id=sessao_id)
-                                d_fail = dict(sess.dados_temp or {})
-                                d_fail['_ultimo_cmd_erro'] = cmd
-                                sess.dados_temp = d_fail
-                                sess.etapa = 'venda_erro_retry'
-                                sess.save()
-                                with _automacoes_lock:
-                                    if sessao_id in _automacoes_pap_ativas:
-                                        _automacoes_pap_ativas[sessao_id]['dados'] = d_fail
-                                WhatsAppService().enviar_mensagem_texto(
-                                    telefone,
-                                    "⚠️ O portal voltou para a *Etapa 1* após um erro e *não foi possível reaplicar* todos os dados automaticamente.\n\n"
-                                    f"Detalhe: {msg_rec}\n\n"
-                                    "Digite *REPETIR* para tentar de novo ou *VENDER* para recomeçar.",
-                                )
-                            _executar_ops_django_sync(_sync_recuperacao_falhou)
-                            continue
-                        merged_ctx = automacao._pap_merge_dados_sessao_para_replay(
-                            _run_sync_returning(lambda: (SessaoWhatsapp.objects.get(id=sessao_id).dados_temp or {}))
-                        )
-                        with _automacoes_lock:
-                            if sessao_id in _automacoes_pap_ativas:
-                                _automacoes_pap_ativas[sessao_id]['dados'] = merged_ctx
-                        dados = merged_ctx
-
-                    if action == 'etapa2_viabilidade':
-                        cep_v = cmd.get('cep', '')
-                        numero_v = cmd.get('numero', '')
-                        referencia_v = cmd.get('referencia', '')
-                        sucesso, msg, extra = automacao.etapa2_viabilidade(cep_v, numero_v, referencia_v)
-                        # Códigos especiais primeiro: viabilidade só está concluída quando não há escolha pendente
-                        if isinstance(extra, dict) and extra.get('_codigo') == 'MULTIPLOS_ENDERECOS':
-                            lista = extra.get('lista', [])
-                            with _automacoes_lock:
-                                _automacoes_pap_ativas[sessao_id] = {'automacao': automacao, 'phase': 'viabilidade_endereco', 'bo_usuario_id': bo_id, 'telefone': telefone, 'cmd_queue': ctx.get('cmd_queue') or cmd_queue}
-                            # Incluir referencia no dados_temp para que, ao usuário escolher "1", o cmd tenha referencia
-                            dados_multi = {**dados, 'referencia': referencia_v, 'viabilidade_lista_enderecos': lista}
-                            def _multi():
-                                sess = SessaoWhatsapp.objects.get(id=sessao_id)
-                                sess.etapa = 'venda_selecionar_endereco'
-                                sess.dados_temp = dados_multi
-                                sess.save()
-                                linha = "\n".join(f"  {p['indice']} - {p['texto']}" for p in lista)
-                                WhatsAppService().enviar_mensagem_texto(telefone, f"📋 *Múltiplos endereços:*\n\n{linha}\n\nDigite o *número* do endereço (ex: 1, 2):")
-                            _executar_ops_django_sync(_multi)
-                        elif isinstance(extra, dict) and extra.get('_codigo') == 'COMPLEMENTOS':
-                            lista = extra.get('lista', [])
-                            with _automacoes_lock:
-                                _automacoes_pap_ativas[sessao_id] = {'automacao': automacao, 'phase': 'viabilidade_complemento', 'bo_usuario_id': bo_id, 'telefone': telefone, 'cmd_queue': ctx.get('cmd_queue') or cmd_queue}
-                            def _comp():
-                                sess = SessaoWhatsapp.objects.get(id=sessao_id)
-                                sess.etapa = 'venda_selecionar_complemento'
-                                sess.dados_temp = {**dados, 'viabilidade_lista_complementos': lista}
-                                sess.save()
-                                linha = "\n".join(f"  {p['indice']} - {p['texto']}" for p in lista)
-                                WhatsAppService().enviar_mensagem_texto(telefone, f"📋 *Complementos:*\n\n{linha}\n\nDigite *0* ou *SEM COMPLEMENTO*, ou o número do complemento:")
-                            _executar_ops_django_sync(_comp)
-                        elif extra == "POSSE_ENCONTRADA":
-                            with _automacoes_lock:
-                                _automacoes_pap_ativas[sessao_id] = {'automacao': automacao, 'phase': 'viabilidade_posse', 'bo_usuario_id': bo_id, 'telefone': telefone, 'cmd_queue': ctx.get('cmd_queue') or cmd_queue}
-                            def _posse():
-                                sess = SessaoWhatsapp.objects.get(id=sessao_id)
-                                sess.etapa = 'venda_posse_consultar_outro'
-                                sess.dados_temp = dados
-                                sess.save()
-                                WhatsAppService().enviar_mensagem_texto(telefone, msg + "\n\nDigite outro *CEP* ou *CONCLUIR*:")
-                            _executar_ops_django_sync(_posse)
-                        elif extra == "INDISPONIVEL_TECNICO":
-                            with _automacoes_lock:
-                                _automacoes_pap_ativas[sessao_id] = {'automacao': automacao, 'phase': 'viabilidade_indisponivel', 'bo_usuario_id': bo_id, 'telefone': telefone, 'cmd_queue': ctx.get('cmd_queue') or cmd_queue}
-                            def _indisp():
-                                sess = SessaoWhatsapp.objects.get(id=sessao_id)
-                                sess.etapa = 'venda_indisponivel_voltar'
-                                sess.dados_temp = dados
-                                sess.save()
-                                WhatsAppService().enviar_mensagem_texto(telefone, msg + "\n\nDigite outro *CEP* ou *CONCLUIR*:")
-                            _executar_ops_django_sync(_indisp)
-                        elif msg == "PAP_ERRO_PORTAL_NIO":
-                            automacao._fechar_sessao()
-                            def _ops_portal():
-                                liberar_bo(bo_id, telefone)
-                                sess = SessaoWhatsapp.objects.get(id=sessao_id)
-                                sess.etapa = 'inicial'
-                                sess.dados_temp = {}
-                                sess.save()
-                                WhatsAppService().enviar_mensagem_texto(
-                                    telefone,
-                                    "⚠️ O portal do PAP está com problemas no momento. Por favor, abra um chamado na *Nio* para que possamos verificar.\n\nDigite *VENDER* para tentar novamente mais tarde."
-                                )
-                            _executar_ops_django_sync(_ops_portal)
-                        elif sucesso:
-                            # Viabilidade realmente concluída (endereço único ou já escolhido)
-                            with _automacoes_lock:
-                                if sessao_id in _automacoes_pap_ativas:
-                                    _automacoes_pap_ativas[sessao_id]['dados'] = dados
-                            protocolo = automacao.dados_pedido.get('protocolo', '')
-                            msg_viab = "✅ Endereço disponível para instalação!"
-                            if protocolo:
-                                msg_viab += f"\n📋 Protocolo: {protocolo}"
-                            msg_viab += "\n\n📋 *ETAPA 2: CLIENTE*\n\nDigite o *CPF* do cliente:"
-                            def _ok_viab():
-                                sess = SessaoWhatsapp.objects.get(id=sessao_id)
-                                try:
-                                    from crm_app.funil_venda_wpp_service import funil_registrar_protocolo
-                                    funil_registrar_protocolo(sess, protocolo or '')
-                                except Exception:
-                                    pass
-                                d_v = dict(sess.dados_temp or {})
-                                d_v.pop('pap_replay_endereco_idx', None)
-                                d_v.pop('pap_replay_complemento_escolha', None)
-                                sess.dados_temp = d_v
-                                sess.etapa = 'venda_cpf'
-                                sess.save()
-                                WhatsAppService().enviar_mensagem_texto(telefone, msg_viab)
-                            _executar_ops_django_sync(_ok_viab)
-                        else:
-                            automacao._fechar_sessao()
-                            def _indisp_fim():
-                                liberar_bo(bo_id, telefone)
-                                sess = SessaoWhatsapp.objects.get(id=sessao_id)
-                                sess.etapa = 'inicial'
-                                sess.dados_temp = {}
-                                sess.save()
-                                WhatsAppService().enviar_mensagem_texto(telefone, f"❌ Endereço indisponível. {msg}\n\nDigite *VENDER* para tentar novamente.")
-                            _executar_ops_django_sync(_indisp_fim)
-                        continue
-
-                    if action == 'etapa3':
-                        cpf = cmd.get('cpf', '')
-                        sucesso, msg, _ = automacao.etapa3_cadastro_cliente(cpf)
-                        def _sync_etapa3():
-                            sess = SessaoWhatsapp.objects.get(id=sessao_id)
-                            if sucesso:
-                                dados = sess.dados_temp or {}
-                                dados['cpf_cliente'] = cpf
-                                sess.etapa = 'venda_celular'
-                                sess.dados_temp = dados
-                                sess.save()
-                                try:
-                                    from crm_app.funil_venda_wpp_service import funil_registrar_evento_sessao
-                                    funil_registrar_evento_sessao(sess, 'venda_cpf', {'cpf_cliente': cpf})
-                                except Exception:
-                                    pass
-                                with _automacoes_lock:
-                                    if sessao_id in _automacoes_pap_ativas:
-                                        _automacoes_pap_ativas[sessao_id]['dados'] = dados
-                                WhatsAppService().enviar_mensagem_texto(
-                                    telefone,
-                                    f"✅ {msg}\n\n📱 *ETAPA 3: CONTATO*\n\nDigite o *celular principal* do cliente (com DDD):"
-                                )
-                            else:
-                                if msg == "PAP_ERRO_PORTAL_NIO":
-                                    _encerrar_automacao_pap(sessao_id, (sess.dados_temp or {}).get('bo_usuario_id'), telefone)
-                                    sess.etapa = 'inicial'
-                                    sess.dados_temp = {}
-                                    sess.save()
-                                    WhatsAppService().enviar_mensagem_texto(
-                                        telefone,
-                                        "⚠️ O portal do PAP está com problemas no momento. Por favor, abra um chamado na *Nio* para que possamos verificar.\n\nDigite *VENDER* para tentar novamente mais tarde."
-                                    )
-                                else:
-                                    WhatsAppService().enviar_mensagem_texto(
-                                        telefone,
-                                        f"❌ Cadastro: {msg}\n\nDigite outro CPF ou *CANCELAR*."
-                                    )
-                        _executar_ops_django_sync(_sync_etapa3)
-                    elif action == 'etapa4':
-                        celular = cmd.get('celular', '')
-                        email = cmd.get('email', '')
-                        celular_sec = cmd.get('celular_sec') or None
-                        sucesso, msg, resultado_credito, _ = automacao.etapa4_contato(celular, email, celular_secundario=celular_sec)
-                        def _sync_etapa4():
-                            sess = SessaoWhatsapp.objects.get(id=sessao_id)
-                            dados = sess.dados_temp or {}
-                            dados['email'] = email
-                            if resultado_credito:
-                                dados['resultado_credito'] = resultado_credito
-                            try:
-                                from crm_app.funil_venda_wpp_service import funil_registrar_credito
-                                if resultado_credito:
-                                    funil_registrar_credito(sess, resultado_credito)
-                            except Exception:
-                                pass
-                            with _automacoes_lock:
-                                if sessao_id in _automacoes_pap_ativas:
-                                    _automacoes_pap_ativas[sessao_id]['dados'] = dados
-                            if not sucesso:
-                                if msg in ("TELEFONE_REJEITADO", "CELULAR_INVALIDO"):
-                                    rejeitados = list(dados.get('celulares_rejeitados') or [])
-                                    # Apenas o número que estava como principal é marcado como recusado (o secundário pode ser usado como novo principal)
-                                    cel_principal_dig = _normalizar_celular_digitos(dados.get('celular', ''))
-                                    if cel_principal_dig and cel_principal_dig not in rejeitados:
-                                        rejeitados.append(cel_principal_dig)
-                                    dados['celulares_rejeitados'] = rejeitados
-                                    dados['celular'] = ''
-                                    dados['celular_sec'] = ''
-                                    dados['email'] = ''
-                                    sess.etapa = 'venda_celular'
-                                    sess.dados_temp = dados
-                                    sess.save()
-                                    WhatsAppService().enviar_mensagem_texto(
-                                        telefone,
-                                        "⚠️ O número excede repetições ou é inválido. Vamos recomeçar os dados de contato.\n\n"
-                                        "Digite o *celular principal* do cliente (com DDD):"
-                                    )
-                                elif msg in ("EMAIL_REJEITADO", "EMAIL_INVALIDO"):
-                                    sess.etapa = 'venda_corrigir_email'
-                                    sess.dados_temp = dados
-                                    sess.save()
-                                    WhatsAppService().enviar_mensagem_texto(telefone, "⚠️ E-mail já usado ou inválido. Digite outro e-mail:")
-                                elif msg == "CREDITO_NEGADO":
-                                    sess.etapa = 'venda_corrigir_cpf'
-                                    sess.dados_temp = dados
-                                    sess.save()
-                                    WhatsAppService().enviar_mensagem_texto(telefone, "❌ Crédito negado para este CPF.\n\nDigite outro CPF para tentar, ou *CANCELAR*:")
-                                elif msg == "PAP_ERRO_PORTAL_NIO":
-                                    _encerrar_automacao_pap(sessao_id, dados.get('bo_usuario_id'), telefone)
-                                    sess.etapa = 'inicial'
-                                    sess.dados_temp = {}
-                                    sess.save()
-                                    WhatsAppService().enviar_mensagem_texto(
-                                        telefone,
-                                        "⚠️ O portal do PAP está com problemas no momento. Por favor, abra um chamado na *Nio* para que possamos verificar.\n\nDigite *VENDER* para tentar novamente mais tarde."
-                                    )
-                                else:
-                                    WhatsAppService().enviar_mensagem_texto(telefone, f"❌ {msg}\n\nDigite *CANCELAR* para sair.")
-                            else:
-                                dados.pop('celulares_rejeitados', None)
-                                sess.etapa = 'venda_forma_pagamento'
-                                sess.dados_temp = dados
-                                sess.save()
-                                texto_formas, _ = _texto_formas_pagamento_por_credito(dados.get('resultado_credito', ''))
-                                WhatsAppService().enviar_mensagem_texto(telefone, "✅ Crédito aprovado!\n\n" + texto_formas)
-                        _executar_ops_django_sync(_sync_etapa4)
-                    elif action == 'etapa5_forma':
-                        forma = cmd.get('forma', 'boleto')
-                        sucesso, msg = automacao.etapa5_selecionar_forma_pagamento(forma)
-                        def _sync_etapa5_forma():
-                            sess = SessaoWhatsapp.objects.get(id=sessao_id)
-                            dados = sess.dados_temp or {}
-                            dados['forma_pagamento'] = forma
-                            with _automacoes_lock:
-                                if sessao_id in _automacoes_pap_ativas:
-                                    _automacoes_pap_ativas[sessao_id]['dados'] = dados
-                            if not sucesso:
-                                WhatsAppService().enviar_mensagem_texto(telefone, f"❌ Forma de pagamento: {msg}\n\nDigite 1, 2 ou 3:")
-                            else:
-                                if forma == 'debito':
-                                    sess.etapa = 'venda_debito_banco'
-                                    sess.dados_temp = dados
-                                    sess.save()
-                                    WhatsAppService().enviar_mensagem_texto(
-                                        telefone,
-                                        "✅ Pagamento: *Débito em Conta*\n\n"
-                                        "🏦 Banco: 1=Itaú 2=Banrisul 3=Santander 4=BB 5=Bradesco 6=Nubank\n\nDigite o número do banco:"
-                                    )
-                                else:
-                                    sess.etapa = 'venda_plano'
-                                    sess.dados_temp = dados
-                                    sess.save()
-                                    forma_nome = {'boleto': 'Boleto', 'cartao': 'Cartão de Crédito'}
-                                    texto_planos = _texto_etapa5_planos(forma or '')
-                                    msg_etapa5 = f"✅ Pagamento: *{forma_nome.get(forma, forma)}*\n\n{texto_planos}"
-                                    worker_t0 = cmd.get('worker_t0')
-                                    if worker_t0 is not None:
-                                        msg_etapa5 += "\n\n⏱ _%.1fs_" % round(time.monotonic() - worker_t0, 1)
-                                    WhatsAppService().enviar_mensagem_texto(telefone, msg_etapa5)
-                        _executar_ops_django_sync(_sync_etapa5_forma)
-                    elif action == 'etapa5_debito':
-                        sucesso, msg = automacao.etapa5_preencher_debito(
-                            cmd.get('banco', ''), cmd.get('agencia', ''),
-                            cmd.get('conta', ''), cmd.get('digito', ''),
-                        )
-                        def _sync_etapa5_debito():
-                            sess = SessaoWhatsapp.objects.get(id=sessao_id)
-                            dados = sess.dados_temp or {}
-                            with _automacoes_lock:
-                                if sessao_id in _automacoes_pap_ativas:
-                                    _automacoes_pap_ativas[sessao_id]['dados'] = dados
-                            if not sucesso:
-                                WhatsAppService().enviar_mensagem_texto(telefone, f"❌ Débito: {msg}\n\nDigite novamente o dígito:")
-                            else:
-                                sess.etapa = 'venda_plano'
-                                sess.save()
-                                WhatsAppService().enviar_mensagem_texto(
-                                    telefone,
-                                    "✅ Débito preenchido!\n\n" + _texto_etapa5_planos('debito')
-                                )
-                        _executar_ops_django_sync(_sync_etapa5_debito)
-                    elif action == 'etapa5_plano':
-                        plano = cmd.get('plano', '500mega')
-                        sucesso, msg = automacao.etapa5_selecionar_plano_com_validacao(plano)
-                        def _sync_etapa5_plano():
-                            sess = SessaoWhatsapp.objects.get(id=sessao_id)
-                            dados = sess.dados_temp or {}
-                            dados['plano'] = plano
-                            with _automacoes_lock:
-                                if sessao_id in _automacoes_pap_ativas:
-                                    _automacoes_pap_ativas[sessao_id]['dados'] = dados
-                            if not sucesso:
-                                WhatsAppService().enviar_mensagem_texto(telefone, f"❌ Plano: {msg}\n\nDigite 1, 2 ou 3:")
-                            else:
-                                sess.etapa = 'venda_fixo'
-                                sess.dados_temp = dados
-                                sess.save()
-                                WhatsAppService().enviar_mensagem_texto(telefone, "✅ Plano selecionado!\n\n📞 Tem *Fixo* (R$ 30/mês)?\n\n1️⃣ Sim\n2️⃣ Não\n\nDigite o número:")
-                        _executar_ops_django_sync(_sync_etapa5_plano)
-                    elif action == 'etapa5_fixo':
-                        tem_fixo = cmd.get('tem_fixo', False)
-                        sucesso, msg = automacao.etapa5_selecionar_fixo(tem_fixo)
-                        def _sync_etapa5_fixo():
-                            sess = SessaoWhatsapp.objects.get(id=sessao_id)
-                            dados = sess.dados_temp or {}
-                            dados['tem_fixo'] = tem_fixo
-                            with _automacoes_lock:
-                                if sessao_id in _automacoes_pap_ativas:
-                                    _automacoes_pap_ativas[sessao_id]['dados'] = dados
-                            if not sucesso:
-                                WhatsAppService().enviar_mensagem_texto(telefone, f"❌ Fixo: {msg}\n\nDigite 1 ou 2:")
-                            else:
-                                if tem_fixo:
-                                    sess.etapa = 'venda_fixo_portabilidade'
-                                else:
-                                    sess.etapa = 'venda_streaming'
-                                sess.dados_temp = dados
-                                sess.save()
-                                if tem_fixo:
-                                    WhatsAppService().enviar_mensagem_texto(
-                                        telefone,
-                                        "✅ Fixo selecionado no PAP!\n\n"
-                                        "📞 *Portabilidade do fixo*\n\n"
-                                        "O cliente deseja *portar* o número fixo de outra operadora?\n\n"
-                                        "1️⃣ Sim\n"
-                                        "2️⃣ Não\n\n"
-                                        "Digite o número:",
-                                    )
-                                else:
-                                    WhatsAppService().enviar_mensagem_texto(
-                                        telefone,
-                                        "✅ Fixo registrado!\n\n📺 Quer *Streaming*?\n\n1️⃣ Sim\n2️⃣ Não\n\nDigite o número:",
-                                    )
-                        _executar_ops_django_sync(_sync_etapa5_fixo)
-                    elif action == 'etapa5_fixo_portabilidade':
-                        quer = cmd.get('quer_portabilidade', False)
-                        numero = cmd.get('numero_port', '') or ''
-                        operadora = cmd.get('operadora_texto', '') or ''
-                        sucesso, msg = automacao.etapa5_fixo_finalizar_portabilidade(quer, numero, operadora)
-
-                        def _sync_etapa5_fixo_port():
-                            sess = SessaoWhatsapp.objects.get(id=sessao_id)
-                            dados = sess.dados_temp or {}
-                            dados['fixo_portabilidade'] = quer
-                            if quer:
-                                dados['fixo_portabilidade_numero'] = numero
-                                dados['fixo_portabilidade_operadora'] = operadora
-                            with _automacoes_lock:
-                                if sessao_id in _automacoes_pap_ativas:
-                                    _automacoes_pap_ativas[sessao_id]['dados'] = dados
-                            if not sucesso:
-                                WhatsAppService().enviar_mensagem_texto(
-                                    telefone,
-                                    f"❌ Portabilidade/Salvar fixo: {msg}\n\n"
-                                    "Verifique os dados ou tente de novo.",
-                                )
-                            else:
-                                sess.etapa = 'venda_streaming'
-                                sess.dados_temp = dados
-                                sess.save()
-                                WhatsAppService().enviar_mensagem_texto(
-                                    telefone,
-                                    "✅ Fixo e portabilidade registrados!\n\n"
-                                    "📺 Quer *Streaming*?\n\n"
-                                    "1️⃣ Sim\n"
-                                    "2️⃣ Não\n\n"
-                                    "Digite o número:",
-                                )
-
-                        _executar_ops_django_sync(_sync_etapa5_fixo_port)
-                    elif action == 'etapa5_streaming_avancar':
-                        tem_stream = cmd.get('tem_streaming', False)
-                        streaming_opcoes = cmd.get('streaming_opcoes', '')
-                        plano = cmd.get('plano', '500mega')
-                        def _get_sess_dados():
-                            s = SessaoWhatsapp.objects.get(id=sessao_id)
-                            return s, s.dados_temp or {}
-                        sess, dados = _run_sync_returning(_get_sess_dados)
-                        dados['tem_streaming'] = tem_stream
-                        dados['streaming_opcoes'] = streaming_opcoes
-                        sucesso, msg = automacao.etapa5_selecionar_streaming(tem_stream, streaming_opcoes, plano)
-                        if not sucesso:
-                            def _sync_streaming_err():
-                                WhatsAppService().enviar_mensagem_texto(telefone, f"❌ Streaming: {msg}\n\nDigite 1 ou 2:")
-                            _executar_ops_django_sync(_sync_streaming_err)
-                        else:
-                            sucesso2, msg2 = automacao.etapa5_clicar_avancar()
-                            if not sucesso2:
-                                _encerrar_automacao_pap(sessao_id, dados.get('bo_usuario_id'), telefone)
-                                def _sync_avancar_err():
-                                    s = SessaoWhatsapp.objects.get(id=sessao_id)
-                                    s.etapa = 'inicial'
-                                    s.dados_temp = {}
-                                    s.save()
-                                    WhatsAppService().enviar_mensagem_texto(telefone, f"❌ Erro ao avançar: {msg2}\n\nDigite *VENDER* para tentar novamente.")
-                                _executar_ops_django_sync(_sync_avancar_err)
-                            else:
-                                def enviar(m):
-                                    def _():
-                                        try:
-                                            WhatsAppService().enviar_mensagem_texto(telefone, m)
-                                        except Exception as e:
-                                            logger.error(f"[VENDA PAP] Erro ao enviar: {e}")
-                                    _executar_ops_django_sync(_)
-                                def resetar():
-                                    def _():
-                                        try:
-                                            s = SessaoWhatsapp.objects.get(id=sessao_id)
-                                            s.etapa = 'inicial'
-                                            s.dados_temp = {}
-                                            s.save()
-                                        except Exception:
-                                            pass
-                                        from crm_app.pool_bo_pap import liberar_bo
-                                        liberar_bo(dados.get('bo_usuario_id'), telefone)
-                                    _executar_ops_django_sync(_)
-                                _executar_venda_pap_etapa6_em_diante(
-                                    telefone, sessao_id, dados, automacao,
-                                    ctx.get('vendedor_matricula') or dados.get('matricula_pap'),
-                                    ctx.get('vendedor_id') or dados.get('vendedor_id'),
-                                    ctx.get('vendedor_nome') or dados.get('vendedor_nome', ''),
-                                    dados.get('bo_usuario_id'),
-                                    enviar, resetar,
-                                )
-                    elif action == 'selecionar_endereco':
-                        idx = cmd.get('idx', 1)
-                        cep, numero, ref = cmd.get('cep', ''), cmd.get('numero', ''), cmd.get('referencia', '')
-                        sucesso, msg = automacao.etapa2_selecionar_endereco_instalacao(idx)
-                        dados = _run_sync_returning(lambda: (SessaoWhatsapp.objects.get(id=sessao_id).dados_temp or {}))
-                        if not sucesso:
-                            def _sync_sel_err():
-                                WhatsAppService().enviar_mensagem_texto(telefone, f"❌ {msg}\n\nDigite outro número ou *CANCELAR*.")
-                            _executar_ops_django_sync(_sync_sel_err)
-                        else:
-                            sucesso2, msg2, extra2 = automacao.etapa2_preencher_referencia_e_continuar(cep, numero, ref)
-                            # Encerrar automação no worker thread (não dentro do sync) para evitar "Cannot switch to a different thread"
-                            if not sucesso2 and extra2 != "POSSE_ENCONTRADA" and extra2 != "INDISPONIVEL_TECNICO":
-                                _encerrar_automacao_pap(sessao_id, dados.get('bo_usuario_id'), telefone)
-                            worker_t0 = cmd.get('worker_t0')
-                            def _sync_sel_resposta():
-                                import time
-                                sess = SessaoWhatsapp.objects.get(id=sessao_id)
-                                if not sucesso2:
-                                    if extra2 == "POSSE_ENCONTRADA":
-                                        sess.etapa = 'venda_posse_consultar_outro'
-                                        sess.save()
-                                        WhatsAppService().enviar_mensagem_texto(telefone, msg2 + "\n\nDigite outro *CEP* (8 dígitos) ou *CONCLUIR* para sair.")
-                                    elif extra2 == "INDISPONIVEL_TECNICO":
-                                        sess.etapa = 'venda_indisponivel_voltar'
-                                        sess.save()
-                                        WhatsAppService().enviar_mensagem_texto(telefone, msg2 + "\n\nDigite outro *CEP* (8 dígitos) ou *CONCLUIR* para sair.")
-                                    else:
-                                        sess.etapa = 'inicial'
-                                        sess.dados_temp = {}
-                                        sess.save()
-                                        WhatsAppService().enviar_mensagem_texto(telefone, f"❌ {msg2}\n\nDigite *VENDER* para tentar novamente.")
-                                elif isinstance(extra2, dict) and extra2.get('_codigo') == 'COMPLEMENTOS':
-                                    with _automacoes_lock:
-                                        ctx_up = _automacoes_pap_ativas.get(sessao_id) or {}
-                                        ctx_up['phase'] = 'viabilidade_complemento'
-                                        ctx_up['dados'] = dados
-                                        ctx_up['cmd_queue'] = cmd_queue
-                                        _automacoes_pap_ativas[sessao_id] = ctx_up
-                                    lista = extra2.get('lista', [])
-                                    sess.etapa = 'venda_selecionar_complemento'
-                                    sess.dados_temp = {
-                                        **dados,
-                                        'viabilidade_lista_complementos': lista,
-                                        'pap_replay_endereco_idx': cmd.get('idx', dados.get('pap_replay_endereco_idx')),
-                                    }
-                                    sess.save()
-                                    linha = "\n".join(f"  {p['indice']} - {p['texto']}" for p in lista)
-                                    WhatsAppService().enviar_mensagem_texto(telefone, f"📋 *Complementos encontrados:*\n\n{linha}\n\nDigite *0* ou *SEM COMPLEMENTO* se não tiver, ou o *número* do complemento (ex: 1, 2, 3):")
-                                else:
-                                    dados_sel = {**dados, 'pap_replay_endereco_idx': cmd.get('idx', 1)}
-                                    with _automacoes_lock:
-                                        _automacoes_pap_ativas[sessao_id] = {
-                                            'automacao': automacao, 'phase': 'venda',
-                                            'dados': dados_sel, 'bo_usuario_id': dados_sel.get('bo_usuario_id'), 'telefone': telefone,
-                                            'vendedor_id': dados_sel.get('vendedor_id'), 'vendedor_matricula': dados_sel.get('matricula_pap'),
-                                            'vendedor_nome': dados_sel.get('vendedor_nome', ''), 'cmd_queue': cmd_queue,
-                                        }
-                                    sess.etapa = 'venda_cpf'
-                                    sess.dados_temp = dados_sel
-                                    sess.save()
-                                    protocolo = automacao.dados_pedido.get('protocolo', '')
-                                    msg_ok = "✅ Endereço disponível!" + (f"\n📋 Protocolo: {protocolo}" if protocolo else "")
-                                    elapsed = (time.monotonic() - worker_t0) if worker_t0 is not None else 0
-                                    msg_ok += "\n\n⏱ _%.1fs_" % round(elapsed, 1)
-                                    WhatsAppService().enviar_mensagem_texto(telefone, msg_ok + "\n\n📋 *ETAPA 2: CLIENTE*\n\nDigite o *CPF* do cliente:")
-                            _executar_ops_django_sync(_sync_sel_resposta)
-                    elif action == 'modal_posse_voltar':
-                        cep_novo = cmd.get('cep_novo', '')
-                        automacao.etapa2_modal_posse_clicar_consultar_outro()
-                        def _sync_modal_posse():
-                            sess = SessaoWhatsapp.objects.get(id=sessao_id)
-                            dados = sess.dados_temp or {}
-                            dados['cep'] = cep_novo
-                            sess.etapa = 'venda_numero'
-                            sess.dados_temp = dados
-                            sess.save()
-                            with _automacoes_lock:
-                                if sessao_id in _automacoes_pap_ativas:
-                                    _automacoes_pap_ativas[sessao_id]['dados'] = dados
-                            WhatsAppService().enviar_mensagem_texto(telefone, f"✅ CEP: *{cep_novo}*\n\nDigite o *número* do endereço:\n(ou digite *SN* se não houver número)")
-                        _executar_ops_django_sync(_sync_modal_posse)
-                    elif action == 'modal_indisponivel_voltar':
-                        cep_novo = cmd.get('cep_novo', '')
-                        automacao.etapa2_modal_indisponivel_clicar_voltar()
-                        def _sync_modal_indisp():
-                            sess = SessaoWhatsapp.objects.get(id=sessao_id)
-                            dados = sess.dados_temp or {}
-                            dados['cep'] = cep_novo
-                            sess.etapa = 'venda_numero'
-                            sess.dados_temp = dados
-                            sess.save()
-                            with _automacoes_lock:
-                                if sessao_id in _automacoes_pap_ativas:
-                                    _automacoes_pap_ativas[sessao_id]['dados'] = dados
-                            WhatsAppService().enviar_mensagem_texto(telefone, f"✅ CEP: *{cep_novo}*\n\nDigite o *número* do endereço:\n(ou digite *SN* se não houver número)")
-                        _executar_ops_django_sync(_sync_modal_indisp)
-                    elif action == 'selecionar_complemento':
-                        escolha = cmd.get('escolha', '')  # '0' ou 'sem' ou número
-                        cep, numero = cmd.get('cep', ''), cmd.get('numero', '')
-                        dados = _run_sync_returning(lambda: (SessaoWhatsapp.objects.get(id=sessao_id).dados_temp or {}))
-                        if escolha.upper() in ("0", "SEM", "SEM COMPLEMENTO", "NAO", "NÃO", "N"):
-                            sucesso, msg = automacao.etapa2_selecionar_sem_complemento()
-                        elif escolha.isdigit():
-                            sucesso, msg = automacao.etapa2_selecionar_complemento(int(escolha))
-                        else:
-                            sucesso, msg = False, "Opção inválida"
-                        if not sucesso:
-                            def _sync_comp_err():
-                                lista = dados.get('viabilidade_lista_complementos', [])
-                                linha = "\n".join(f"  {p['indice']} - {p['texto']}" for p in lista)
-                                WhatsAppService().enviar_mensagem_texto(telefone, f"❌ {msg}\n\nDigite *0* ou *SEM COMPLEMENTO*, ou o número (ex: 1)\n\n{linha}")
-                            _executar_ops_django_sync(_sync_comp_err)
-                        else:
-                            sucesso2, msg2, extra2 = automacao.etapa2_clicar_avancar_apos_complemento(cep, numero)
-                            if not sucesso2 and extra2 != "POSSE_ENCONTRADA" and extra2 != "INDISPONIVEL_TECNICO":
-                                _encerrar_automacao_pap(sessao_id, dados.get('bo_usuario_id'), telefone)
-                            def _sync_comp_resposta():
-                                sess = SessaoWhatsapp.objects.get(id=sessao_id)
-                                if not sucesso2:
-                                    if extra2 == "POSSE_ENCONTRADA":
-                                        sess.etapa = 'venda_posse_consultar_outro'
-                                        sess.save()
-                                        WhatsAppService().enviar_mensagem_texto(telefone, msg2 + "\n\nDigite outro *CEP* (8 dígitos) ou *CONCLUIR* para sair.")
-                                    elif extra2 == "INDISPONIVEL_TECNICO":
-                                        sess.etapa = 'venda_indisponivel_voltar'
-                                        sess.save()
-                                        WhatsAppService().enviar_mensagem_texto(telefone, msg2 + "\n\nDigite outro *CEP* (8 dígitos) ou *CONCLUIR* para sair.")
-                                    else:
-                                        sess.etapa = 'inicial'
-                                        sess.dados_temp = {}
-                                        sess.save()
-                                        WhatsAppService().enviar_mensagem_texto(telefone, f"❌ {msg2}\n\nDigite *VENDER* para tentar novamente.")
-                                else:
-                                    dados_comp = {**dados, 'pap_replay_complemento_escolha': (escolha or '').strip()}
-                                    with _automacoes_lock:
-                                        _automacoes_pap_ativas[sessao_id] = {
-                                            'automacao': automacao, 'phase': 'venda',
-                                            'dados': dados_comp, 'bo_usuario_id': dados_comp.get('bo_usuario_id'), 'telefone': telefone,
-                                            'vendedor_id': dados_comp.get('vendedor_id'), 'vendedor_matricula': dados_comp.get('matricula_pap'),
-                                            'vendedor_nome': dados_comp.get('vendedor_nome', ''), 'cmd_queue': cmd_queue,
-                                        }
-                                    sess.etapa = 'venda_cpf'
-                                    sess.dados_temp = dados_comp
-                                    sess.save()
-                                    protocolo = automacao.dados_pedido.get('protocolo', '')
-                                    msg_ok = "✅ Endereço disponível!" + (f"\n📋 Protocolo: {protocolo}" if protocolo else "")
-                                    worker_t0 = cmd.get('worker_t0')
-                                    if worker_t0 is not None:
-                                        import time
-                                        elapsed = time.monotonic() - worker_t0
-                                        msg_ok += "\n\n⏱ _%.1fs_" % round(elapsed, 1)
-                                    WhatsAppService().enviar_mensagem_texto(telefone, msg_ok + "\n\n📋 *ETAPA 2: CLIENTE*\n\nDigite o *CPF* do cliente:")
-                            _executar_ops_django_sync(_sync_comp_resposta)
-                except Exception as e:
-                    logger.exception(f"[PAP Worker] Erro ao processar comando: {e}")
-                    err_msg = str(e)
-                    retry_count = cmd.get('_retry_count', 0)
-                    if retry_count < 1:
-                        try:
-                            cmd_retry = {**cmd, '_retry_count': retry_count + 1}
-                            cmd_queue.put(cmd_retry)
-                            logger.info("[PAP Worker] Repetindo comando automaticamente (tentativa %s)", retry_count + 2)
-                        except Exception:
-                            pass
-                        else:
-                            continue
-                    def _sync_send_error():
-                        try:
-                            from crm_app.models import SessaoWhatsapp
-                            sess = SessaoWhatsapp.objects.get(id=sessao_id)
-                            d = dict(sess.dados_temp or {})
-                            d['_ultimo_cmd_erro'] = cmd
-                            sess.dados_temp = d
-                            sess.etapa = 'venda_erro_retry'
-                            sess.save()
-                            with _automacoes_lock:
-                                if sessao_id in _automacoes_pap_ativas:
-                                    _automacoes_pap_ativas[sessao_id]['dados'] = d
-                            err_str = err_msg.lower()
-                            if "timeout" in err_str or "timed out" in err_str:
-                                msg_erro = (
-                                    "⏱ O site está demorando para responder na etapa atual.\n\n"
-                                    "Seus dados foram salvos. Digite *REPETIR* para tentar novamente ou *CANCELAR* para sair."
-                                )
-                            else:
-                                msg_erro = (
-                                    f"❌ Ocorreu um erro: {err_msg}\n\n"
-                                    "Seus dados foram salvos. Digite *REPETIR* para tentar a última etapa novamente ou *CANCELAR* para sair."
-                                )
-                            WhatsAppService().enviar_mensagem_texto(telefone, msg_erro)
-                        except Exception as sync_err:
-                            logger.warning("[PAP Worker] Erro ao salvar sessão/notificar: %s", sync_err)
-                            try:
-                                WhatsAppService().enviar_mensagem_texto(
-                                    telefone,
-                                    f"❌ Erro: {err_msg}\n\nDigite *VENDER* para tentar novamente."
-                                )
-                            except Exception:
-                                pass
-                    try:
-                        _executar_ops_django_sync(_sync_send_error)
-                    except Exception:
-                        pass
 
         if mensagem_limpa in ('SIM', 'S'):
             # Obter login BackOffice do pool (seleção randômica entre disponíveis para automação VENDER)
@@ -4471,7 +4489,8 @@ def _processar_etapa_venda(telefone: str, mensagem: str, sessao, etapa: str, web
                     t_save = threading.Thread(target=_db_save_e_notify)
                     t_save.start()
                     t_save.join(timeout=15)
-                    _pap_worker_loop(cmd_queue, sess.id, telefone, bo_id)
+                    from crm_app.whatsapp_service import WhatsAppService as _WppSvc
+                    _pap_worker_loop(cmd_queue, sess.id, telefone, bo_id, whatsapp_service_cls=_WppSvc, executar_ops_sync=_executar_ops_django_sync, run_sync_returning=_run_sync_returning)
                 except Exception as e:
                     logger.exception("[VENDER] Erro na thread login/novo pedido")
                     if automacao is not None:
@@ -4610,757 +4629,6 @@ def _processar_etapa_venda(telefone: str, mensagem: str, sessao, etapa: str, web
         from crm_app.pool_bo_pap import liberar_bo
         import threading
 
-        def _executar_ops_django_sync(func):
-            """Executa operações Django em thread limpa (evita SynchronousOnlyOperation após Playwright)."""
-            q = queue.Queue()
-            def run():
-                try:
-                    import django.db
-                    django.db.close_old_connections()
-                    func()
-                    q.put(None)
-                except Exception as e:
-                    q.put(e)
-            t = threading.Thread(target=run)
-            t.start()
-            t.join(timeout=60)
-            if not q.empty():
-                exc = q.get()
-                if exc:
-                    raise exc
-
-        def _run_sync_returning(callable):
-            """Executa callable em thread e retorna o valor (para leituras Django no PAP worker)."""
-            result = [None]
-            exc_holder = [None]
-            def run():
-                try:
-                    import django.db
-                    django.db.close_old_connections()
-                    result[0] = callable()
-                except Exception as e:
-                    exc_holder[0] = e
-            t = threading.Thread(target=run)
-            t.start()
-            t.join(timeout=60)
-            if exc_holder[0]:
-                raise exc_holder[0]
-            return result[0]
-
-        def _pap_worker_loop(cmd_queue, sessao_id, telefone, bo_id):
-            """Loop do worker: processa comandos na mesma thread da automação (evita 'cannot switch to different thread')."""
-            from crm_app.models import SessaoWhatsapp
-            from crm_app.pool_bo_pap import liberar_bo
-            while True:
-                try:
-                    with _automacoes_lock:
-                        ctx = _automacoes_pap_ativas.get(sessao_id)
-                    if not ctx:
-                        break
-                    now_ts = time.monotonic()
-                    deadline = ctx.get('session_deadline')
-                    if deadline is None:
-                        deadline = now_ts + SESSION_TIMEOUT_SECONDS
-                        with _automacoes_lock:
-                            if sessao_id in _automacoes_pap_ativas:
-                                _automacoes_pap_ativas[sessao_id]['session_deadline'] = deadline
-                    remaining = max(0, deadline - now_ts)
-                    if remaining <= 0:
-                        logger.info("[VENDER] Sessão encerrada por tempo (10 min sem comando ou limite de prorrogação)")
-                        break
-                    cmd = cmd_queue.get(timeout=min(60, remaining))
-                except queue.Empty:
-                    continue
-                if cmd.get('action') == 'STOP':
-                    break
-                if cmd.get('action') == 'ESTENDER':
-                    with _automacoes_lock:
-                        ctx = _automacoes_pap_ativas.get(sessao_id)
-                    if not ctx:
-                        break
-                    ext = ctx.get('extension_count', 0)
-                    if ext >= MAX_EXTEND_SESSION_COUNT:
-                        def _msg_limite():
-                            WhatsAppService().enviar_mensagem_texto(
-                                telefone,
-                                "⚠️ Limite de prorrogações atingido (máx. %d). Continue o atendimento ou digite *CANCELAR*."
-                                % MAX_EXTEND_SESSION_COUNT,
-                            )
-                        _executar_ops_django_sync(_msg_limite)
-                    else:
-                        with _automacoes_lock:
-                            if sessao_id in _automacoes_pap_ativas:
-                                _automacoes_pap_ativas[sessao_id]['extension_count'] = ext + 1
-                                _automacoes_pap_ativas[sessao_id]['session_deadline'] = time.monotonic() + (EXTEND_SESSION_MINUTES * 60)
-                        restantes = MAX_EXTEND_SESSION_COUNT - ext - 1
-                        def _msg_ok():
-                            WhatsAppService().enviar_mensagem_texto(
-                                telefone,
-                                "⏱ Tempo *estendido* em mais %d min. Você pode prorrogar mais %d vez(es)."
-                                % (EXTEND_SESSION_MINUTES, restantes),
-                            )
-                        _executar_ops_django_sync(_msg_ok)
-                    continue
-                try:
-                    with _automacoes_lock:
-                        ctx = _automacoes_pap_ativas.get(sessao_id)
-                    if not ctx:
-                        break
-                    automacao = ctx['automacao']
-                    dados = ctx.get('dados', {})
-                    action = cmd.get('action')
-
-                    matricula_replay = (
-                        ctx.get('vendedor_matricula')
-                        or (dados or {}).get('matricula_pap')
-                        or ''
-                    )
-                    if matricula_replay:
-                        etapa_wpp_cur = _run_sync_returning(
-                            lambda: (SessaoWhatsapp.objects.get(id=sessao_id).etapa or '')
-                        )
-                        dados_merge = {**(ctx.get('dados') or {}), **(dados or {})}
-                        ok_rec, msg_rec = automacao.tentar_recuperar_portal_reset_etapa1(
-                            dados_merge, str(matricula_replay), etapa_wpp_cur or ''
-                        )
-                        if not ok_rec:
-                            def _sync_recuperacao_falhou():
-                                sess = SessaoWhatsapp.objects.get(id=sessao_id)
-                                d_fail = dict(sess.dados_temp or {})
-                                d_fail['_ultimo_cmd_erro'] = cmd
-                                sess.dados_temp = d_fail
-                                sess.etapa = 'venda_erro_retry'
-                                sess.save()
-                                with _automacoes_lock:
-                                    if sessao_id in _automacoes_pap_ativas:
-                                        _automacoes_pap_ativas[sessao_id]['dados'] = d_fail
-                                WhatsAppService().enviar_mensagem_texto(
-                                    telefone,
-                                    "⚠️ O portal voltou para a *Etapa 1* após um erro e *não foi possível reaplicar* todos os dados automaticamente.\n\n"
-                                    f"Detalhe: {msg_rec}\n\n"
-                                    "Digite *REPETIR* para tentar de novo ou *VENDER* para recomeçar.",
-                                )
-                            _executar_ops_django_sync(_sync_recuperacao_falhou)
-                            continue
-                        merged_ctx = automacao._pap_merge_dados_sessao_para_replay(
-                            _run_sync_returning(lambda: (SessaoWhatsapp.objects.get(id=sessao_id).dados_temp or {}))
-                        )
-                        with _automacoes_lock:
-                            if sessao_id in _automacoes_pap_ativas:
-                                _automacoes_pap_ativas[sessao_id]['dados'] = merged_ctx
-                        dados = merged_ctx
-
-                    if action == 'etapa2_viabilidade':
-                        cep_v = cmd.get('cep', '')
-                        numero_v = cmd.get('numero', '')
-                        referencia_v = cmd.get('referencia', '')
-                        sucesso, msg, extra = automacao.etapa2_viabilidade(cep_v, numero_v, referencia_v)
-                        # Códigos especiais primeiro: viabilidade só está concluída quando não há escolha pendente
-                        if isinstance(extra, dict) and extra.get('_codigo') == 'MULTIPLOS_ENDERECOS':
-                            lista = extra.get('lista', [])
-                            with _automacoes_lock:
-                                _automacoes_pap_ativas[sessao_id] = {'automacao': automacao, 'phase': 'viabilidade_endereco', 'bo_usuario_id': bo_id, 'telefone': telefone, 'cmd_queue': ctx.get('cmd_queue') or cmd_queue}
-                            # Incluir referencia no dados_temp para que, ao usuário escolher "1", o cmd tenha referencia
-                            dados_multi = {**dados, 'referencia': referencia_v, 'viabilidade_lista_enderecos': lista}
-                            def _multi():
-                                sess = SessaoWhatsapp.objects.get(id=sessao_id)
-                                sess.etapa = 'venda_selecionar_endereco'
-                                sess.dados_temp = dados_multi
-                                sess.save()
-                                linha = "\n".join(f"  {p['indice']} - {p['texto']}" for p in lista)
-                                WhatsAppService().enviar_mensagem_texto(telefone, f"📋 *Múltiplos endereços:*\n\n{linha}\n\nDigite o *número* do endereço (ex: 1, 2):")
-                            _executar_ops_django_sync(_multi)
-                        elif isinstance(extra, dict) and extra.get('_codigo') == 'COMPLEMENTOS':
-                            lista = extra.get('lista', [])
-                            with _automacoes_lock:
-                                _automacoes_pap_ativas[sessao_id] = {'automacao': automacao, 'phase': 'viabilidade_complemento', 'bo_usuario_id': bo_id, 'telefone': telefone, 'cmd_queue': ctx.get('cmd_queue') or cmd_queue}
-                            def _comp():
-                                sess = SessaoWhatsapp.objects.get(id=sessao_id)
-                                sess.etapa = 'venda_selecionar_complemento'
-                                sess.dados_temp = {**dados, 'viabilidade_lista_complementos': lista}
-                                sess.save()
-                                linha = "\n".join(f"  {p['indice']} - {p['texto']}" for p in lista)
-                                WhatsAppService().enviar_mensagem_texto(telefone, f"📋 *Complementos:*\n\n{linha}\n\nDigite *0* ou *SEM COMPLEMENTO*, ou o número do complemento:")
-                            _executar_ops_django_sync(_comp)
-                        elif extra == "POSSE_ENCONTRADA":
-                            with _automacoes_lock:
-                                _automacoes_pap_ativas[sessao_id] = {'automacao': automacao, 'phase': 'viabilidade_posse', 'bo_usuario_id': bo_id, 'telefone': telefone, 'cmd_queue': ctx.get('cmd_queue') or cmd_queue}
-                            def _posse():
-                                sess = SessaoWhatsapp.objects.get(id=sessao_id)
-                                sess.etapa = 'venda_posse_consultar_outro'
-                                sess.dados_temp = dados
-                                sess.save()
-                                WhatsAppService().enviar_mensagem_texto(telefone, msg + "\n\nDigite outro *CEP* ou *CONCLUIR*:")
-                            _executar_ops_django_sync(_posse)
-                        elif extra == "INDISPONIVEL_TECNICO":
-                            with _automacoes_lock:
-                                _automacoes_pap_ativas[sessao_id] = {'automacao': automacao, 'phase': 'viabilidade_indisponivel', 'bo_usuario_id': bo_id, 'telefone': telefone, 'cmd_queue': ctx.get('cmd_queue') or cmd_queue}
-                            def _indisp():
-                                sess = SessaoWhatsapp.objects.get(id=sessao_id)
-                                sess.etapa = 'venda_indisponivel_voltar'
-                                sess.dados_temp = dados
-                                sess.save()
-                                WhatsAppService().enviar_mensagem_texto(telefone, msg + "\n\nDigite outro *CEP* ou *CONCLUIR*:")
-                            _executar_ops_django_sync(_indisp)
-                        elif msg == "PAP_ERRO_PORTAL_NIO":
-                            automacao._fechar_sessao()
-                            def _ops_portal():
-                                liberar_bo(bo_id, telefone)
-                                sess = SessaoWhatsapp.objects.get(id=sessao_id)
-                                sess.etapa = 'inicial'
-                                sess.dados_temp = {}
-                                sess.save()
-                                WhatsAppService().enviar_mensagem_texto(
-                                    telefone,
-                                    "⚠️ O portal do PAP está com problemas no momento. Por favor, abra um chamado na *Nio* para que possamos verificar.\n\nDigite *VENDER* para tentar novamente mais tarde."
-                                )
-                            _executar_ops_django_sync(_ops_portal)
-                        elif sucesso:
-                            # Viabilidade realmente concluída (endereço único ou já escolhido)
-                            with _automacoes_lock:
-                                if sessao_id in _automacoes_pap_ativas:
-                                    _automacoes_pap_ativas[sessao_id]['dados'] = dados
-                            protocolo = automacao.dados_pedido.get('protocolo', '')
-                            msg_viab = "✅ Endereço disponível para instalação!"
-                            if protocolo:
-                                msg_viab += f"\n📋 Protocolo: {protocolo}"
-                            msg_viab += "\n\n📋 *ETAPA 2: CLIENTE*\n\nDigite o *CPF* do cliente:"
-                            def _ok_viab():
-                                sess = SessaoWhatsapp.objects.get(id=sessao_id)
-                                try:
-                                    from crm_app.funil_venda_wpp_service import funil_registrar_protocolo
-                                    funil_registrar_protocolo(sess, protocolo or '')
-                                except Exception:
-                                    pass
-                                d_v = dict(sess.dados_temp or {})
-                                d_v.pop('pap_replay_endereco_idx', None)
-                                d_v.pop('pap_replay_complemento_escolha', None)
-                                sess.dados_temp = d_v
-                                sess.etapa = 'venda_cpf'
-                                sess.save()
-                                WhatsAppService().enviar_mensagem_texto(telefone, msg_viab)
-                            _executar_ops_django_sync(_ok_viab)
-                        else:
-                            automacao._fechar_sessao()
-                            def _indisp_fim():
-                                liberar_bo(bo_id, telefone)
-                                sess = SessaoWhatsapp.objects.get(id=sessao_id)
-                                sess.etapa = 'inicial'
-                                sess.dados_temp = {}
-                                sess.save()
-                                WhatsAppService().enviar_mensagem_texto(telefone, f"❌ Endereço indisponível. {msg}\n\nDigite *VENDER* para tentar novamente.")
-                            _executar_ops_django_sync(_indisp_fim)
-                        continue
-
-                    if action == 'etapa3':
-                        cpf = cmd.get('cpf', '')
-                        sucesso, msg, _ = automacao.etapa3_cadastro_cliente(cpf)
-                        def _sync_etapa3():
-                            sess = SessaoWhatsapp.objects.get(id=sessao_id)
-                            if sucesso:
-                                dados = sess.dados_temp or {}
-                                dados['cpf_cliente'] = cpf
-                                sess.etapa = 'venda_celular'
-                                sess.dados_temp = dados
-                                sess.save()
-                                try:
-                                    from crm_app.funil_venda_wpp_service import funil_registrar_evento_sessao
-                                    funil_registrar_evento_sessao(sess, 'venda_cpf', {'cpf_cliente': cpf})
-                                except Exception:
-                                    pass
-                                with _automacoes_lock:
-                                    if sessao_id in _automacoes_pap_ativas:
-                                        _automacoes_pap_ativas[sessao_id]['dados'] = dados
-                                WhatsAppService().enviar_mensagem_texto(
-                                    telefone,
-                                    f"✅ {msg}\n\n📱 *ETAPA 3: CONTATO*\n\nDigite o *celular principal* do cliente (com DDD):"
-                                )
-                            else:
-                                if msg == "PAP_ERRO_PORTAL_NIO":
-                                    _encerrar_automacao_pap(sessao_id, (sess.dados_temp or {}).get('bo_usuario_id'), telefone)
-                                    sess.etapa = 'inicial'
-                                    sess.dados_temp = {}
-                                    sess.save()
-                                    WhatsAppService().enviar_mensagem_texto(
-                                        telefone,
-                                        "⚠️ O portal do PAP está com problemas no momento. Por favor, abra um chamado na *Nio* para que possamos verificar.\n\nDigite *VENDER* para tentar novamente mais tarde."
-                                    )
-                                else:
-                                    WhatsAppService().enviar_mensagem_texto(
-                                        telefone,
-                                        f"❌ Cadastro: {msg}\n\nDigite outro CPF ou *CANCELAR*."
-                                    )
-                        _executar_ops_django_sync(_sync_etapa3)
-                    elif action == 'etapa4':
-                        celular = cmd.get('celular', '')
-                        email = cmd.get('email', '')
-                        celular_sec = cmd.get('celular_sec') or None
-                        sucesso, msg, resultado_credito, _ = automacao.etapa4_contato(celular, email, celular_secundario=celular_sec)
-                        def _sync_etapa4():
-                            sess = SessaoWhatsapp.objects.get(id=sessao_id)
-                            dados = sess.dados_temp or {}
-                            dados['email'] = email
-                            if resultado_credito:
-                                dados['resultado_credito'] = resultado_credito
-                            try:
-                                from crm_app.funil_venda_wpp_service import funil_registrar_credito
-                                if resultado_credito:
-                                    funil_registrar_credito(sess, resultado_credito)
-                            except Exception:
-                                pass
-                            with _automacoes_lock:
-                                if sessao_id in _automacoes_pap_ativas:
-                                    _automacoes_pap_ativas[sessao_id]['dados'] = dados
-                            if not sucesso:
-                                if msg in ("TELEFONE_REJEITADO", "CELULAR_INVALIDO"):
-                                    rejeitados = list(dados.get('celulares_rejeitados') or [])
-                                    # Apenas o número que estava como principal é marcado como recusado (o secundário pode ser usado como novo principal)
-                                    cel_principal_dig = _normalizar_celular_digitos(dados.get('celular', ''))
-                                    if cel_principal_dig and cel_principal_dig not in rejeitados:
-                                        rejeitados.append(cel_principal_dig)
-                                    dados['celulares_rejeitados'] = rejeitados
-                                    dados['celular'] = ''
-                                    dados['celular_sec'] = ''
-                                    dados['email'] = ''
-                                    sess.etapa = 'venda_celular'
-                                    sess.dados_temp = dados
-                                    sess.save()
-                                    WhatsAppService().enviar_mensagem_texto(
-                                        telefone,
-                                        "⚠️ O número excede repetições ou é inválido. Vamos recomeçar os dados de contato.\n\n"
-                                        "Digite o *celular principal* do cliente (com DDD):"
-                                    )
-                                elif msg in ("EMAIL_REJEITADO", "EMAIL_INVALIDO"):
-                                    sess.etapa = 'venda_corrigir_email'
-                                    sess.dados_temp = dados
-                                    sess.save()
-                                    WhatsAppService().enviar_mensagem_texto(telefone, "⚠️ E-mail já usado ou inválido. Digite outro e-mail:")
-                                elif msg == "CREDITO_NEGADO":
-                                    sess.etapa = 'venda_corrigir_cpf'
-                                    sess.dados_temp = dados
-                                    sess.save()
-                                    WhatsAppService().enviar_mensagem_texto(telefone, "❌ Crédito negado para este CPF.\n\nDigite outro CPF para tentar, ou *CANCELAR*:")
-                                elif msg == "PAP_ERRO_PORTAL_NIO":
-                                    _encerrar_automacao_pap(sessao_id, dados.get('bo_usuario_id'), telefone)
-                                    sess.etapa = 'inicial'
-                                    sess.dados_temp = {}
-                                    sess.save()
-                                    WhatsAppService().enviar_mensagem_texto(
-                                        telefone,
-                                        "⚠️ O portal do PAP está com problemas no momento. Por favor, abra um chamado na *Nio* para que possamos verificar.\n\nDigite *VENDER* para tentar novamente mais tarde."
-                                    )
-                                else:
-                                    WhatsAppService().enviar_mensagem_texto(telefone, f"❌ {msg}\n\nDigite *CANCELAR* para sair.")
-                            else:
-                                dados.pop('celulares_rejeitados', None)
-                                sess.etapa = 'venda_forma_pagamento'
-                                sess.dados_temp = dados
-                                sess.save()
-                                texto_formas, _ = _texto_formas_pagamento_por_credito(dados.get('resultado_credito', ''))
-                                WhatsAppService().enviar_mensagem_texto(telefone, "✅ Crédito aprovado!\n\n" + texto_formas)
-                        _executar_ops_django_sync(_sync_etapa4)
-                    elif action == 'etapa5_forma':
-                        forma = cmd.get('forma', 'boleto')
-                        sucesso, msg = automacao.etapa5_selecionar_forma_pagamento(forma)
-                        def _sync_etapa5_forma():
-                            sess = SessaoWhatsapp.objects.get(id=sessao_id)
-                            dados = sess.dados_temp or {}
-                            dados['forma_pagamento'] = forma
-                            with _automacoes_lock:
-                                if sessao_id in _automacoes_pap_ativas:
-                                    _automacoes_pap_ativas[sessao_id]['dados'] = dados
-                            if not sucesso:
-                                WhatsAppService().enviar_mensagem_texto(telefone, f"❌ Forma de pagamento: {msg}\n\nDigite 1, 2 ou 3:")
-                            else:
-                                if forma == 'debito':
-                                    sess.etapa = 'venda_debito_banco'
-                                    sess.dados_temp = dados
-                                    sess.save()
-                                    WhatsAppService().enviar_mensagem_texto(
-                                        telefone,
-                                        "✅ Pagamento: *Débito em Conta*\n\n"
-                                        "🏦 Banco: 1=Itaú 2=Banrisul 3=Santander 4=BB 5=Bradesco 6=Nubank\n\nDigite o número do banco:"
-                                    )
-                                else:
-                                    sess.etapa = 'venda_plano'
-                                    sess.dados_temp = dados
-                                    sess.save()
-                                    forma_nome = {'boleto': 'Boleto', 'cartao': 'Cartão de Crédito'}
-                                    texto_planos = _texto_etapa5_planos(forma or '')
-                                    msg_etapa5 = f"✅ Pagamento: *{forma_nome.get(forma, forma)}*\n\n{texto_planos}"
-                                    worker_t0 = cmd.get('worker_t0')
-                                    if worker_t0 is not None:
-                                        msg_etapa5 += "\n\n⏱ _%.1fs_" % round(time.monotonic() - worker_t0, 1)
-                                    WhatsAppService().enviar_mensagem_texto(telefone, msg_etapa5)
-                        _executar_ops_django_sync(_sync_etapa5_forma)
-                    elif action == 'etapa5_debito':
-                        sucesso, msg = automacao.etapa5_preencher_debito(
-                            cmd.get('banco', ''), cmd.get('agencia', ''),
-                            cmd.get('conta', ''), cmd.get('digito', ''),
-                        )
-                        def _sync_etapa5_debito():
-                            sess = SessaoWhatsapp.objects.get(id=sessao_id)
-                            dados = sess.dados_temp or {}
-                            with _automacoes_lock:
-                                if sessao_id in _automacoes_pap_ativas:
-                                    _automacoes_pap_ativas[sessao_id]['dados'] = dados
-                            if not sucesso:
-                                WhatsAppService().enviar_mensagem_texto(telefone, f"❌ Débito: {msg}\n\nDigite novamente o dígito:")
-                            else:
-                                sess.etapa = 'venda_plano'
-                                sess.save()
-                                WhatsAppService().enviar_mensagem_texto(
-                                    telefone,
-                                    "✅ Débito preenchido!\n\n" + _texto_etapa5_planos('debito')
-                                )
-                        _executar_ops_django_sync(_sync_etapa5_debito)
-                    elif action == 'etapa5_plano':
-                        plano = cmd.get('plano', '500mega')
-                        sucesso, msg = automacao.etapa5_selecionar_plano_com_validacao(plano)
-                        def _sync_etapa5_plano():
-                            sess = SessaoWhatsapp.objects.get(id=sessao_id)
-                            dados = sess.dados_temp or {}
-                            dados['plano'] = plano
-                            with _automacoes_lock:
-                                if sessao_id in _automacoes_pap_ativas:
-                                    _automacoes_pap_ativas[sessao_id]['dados'] = dados
-                            if not sucesso:
-                                WhatsAppService().enviar_mensagem_texto(telefone, f"❌ Plano: {msg}\n\nDigite 1, 2 ou 3:")
-                            else:
-                                sess.etapa = 'venda_fixo'
-                                sess.dados_temp = dados
-                                sess.save()
-                                WhatsAppService().enviar_mensagem_texto(telefone, "✅ Plano selecionado!\n\n📞 Tem *Fixo* (R$ 30/mês)?\n\n1️⃣ Sim\n2️⃣ Não\n\nDigite o número:")
-                        _executar_ops_django_sync(_sync_etapa5_plano)
-                    elif action == 'etapa5_fixo':
-                        tem_fixo = cmd.get('tem_fixo', False)
-                        sucesso, msg = automacao.etapa5_selecionar_fixo(tem_fixo)
-                        def _sync_etapa5_fixo():
-                            sess = SessaoWhatsapp.objects.get(id=sessao_id)
-                            dados = sess.dados_temp or {}
-                            dados['tem_fixo'] = tem_fixo
-                            with _automacoes_lock:
-                                if sessao_id in _automacoes_pap_ativas:
-                                    _automacoes_pap_ativas[sessao_id]['dados'] = dados
-                            if not sucesso:
-                                WhatsAppService().enviar_mensagem_texto(telefone, f"❌ Fixo: {msg}\n\nDigite 1 ou 2:")
-                            else:
-                                if tem_fixo:
-                                    sess.etapa = 'venda_fixo_portabilidade'
-                                else:
-                                    sess.etapa = 'venda_streaming'
-                                sess.dados_temp = dados
-                                sess.save()
-                                if tem_fixo:
-                                    WhatsAppService().enviar_mensagem_texto(
-                                        telefone,
-                                        "✅ Fixo selecionado no PAP!\n\n"
-                                        "📞 *Portabilidade do fixo*\n\n"
-                                        "O cliente deseja *portar* o número fixo de outra operadora?\n\n"
-                                        "1️⃣ Sim\n"
-                                        "2️⃣ Não\n\n"
-                                        "Digite o número:",
-                                    )
-                                else:
-                                    WhatsAppService().enviar_mensagem_texto(
-                                        telefone,
-                                        "✅ Fixo registrado!\n\n📺 Quer *Streaming*?\n\n1️⃣ Sim\n2️⃣ Não\n\nDigite o número:",
-                                    )
-                        _executar_ops_django_sync(_sync_etapa5_fixo)
-                    elif action == 'etapa5_fixo_portabilidade':
-                        quer = cmd.get('quer_portabilidade', False)
-                        numero = cmd.get('numero_port', '') or ''
-                        operadora = cmd.get('operadora_texto', '') or ''
-                        sucesso, msg = automacao.etapa5_fixo_finalizar_portabilidade(quer, numero, operadora)
-
-                        def _sync_etapa5_fixo_port():
-                            sess = SessaoWhatsapp.objects.get(id=sessao_id)
-                            dados = sess.dados_temp or {}
-                            dados['fixo_portabilidade'] = quer
-                            if quer:
-                                dados['fixo_portabilidade_numero'] = numero
-                                dados['fixo_portabilidade_operadora'] = operadora
-                            with _automacoes_lock:
-                                if sessao_id in _automacoes_pap_ativas:
-                                    _automacoes_pap_ativas[sessao_id]['dados'] = dados
-                            if not sucesso:
-                                WhatsAppService().enviar_mensagem_texto(
-                                    telefone,
-                                    f"❌ Portabilidade/Salvar fixo: {msg}\n\n"
-                                    "Verifique os dados ou tente de novo.",
-                                )
-                            else:
-                                sess.etapa = 'venda_streaming'
-                                sess.dados_temp = dados
-                                sess.save()
-                                WhatsAppService().enviar_mensagem_texto(
-                                    telefone,
-                                    "✅ Fixo e portabilidade registrados!\n\n"
-                                    "📺 Quer *Streaming*?\n\n"
-                                    "1️⃣ Sim\n"
-                                    "2️⃣ Não\n\n"
-                                    "Digite o número:",
-                                )
-
-                        _executar_ops_django_sync(_sync_etapa5_fixo_port)
-                    elif action == 'etapa5_streaming_avancar':
-                        tem_stream = cmd.get('tem_streaming', False)
-                        streaming_opcoes = cmd.get('streaming_opcoes', '')
-                        plano = cmd.get('plano', '500mega')
-                        def _get_sess_dados():
-                            s = SessaoWhatsapp.objects.get(id=sessao_id)
-                            return s, s.dados_temp or {}
-                        sess, dados = _run_sync_returning(_get_sess_dados)
-                        dados['tem_streaming'] = tem_stream
-                        dados['streaming_opcoes'] = streaming_opcoes
-                        sucesso, msg = automacao.etapa5_selecionar_streaming(tem_stream, streaming_opcoes, plano)
-                        if not sucesso:
-                            def _sync_streaming_err():
-                                WhatsAppService().enviar_mensagem_texto(telefone, f"❌ Streaming: {msg}\n\nDigite 1 ou 2:")
-                            _executar_ops_django_sync(_sync_streaming_err)
-                        else:
-                            sucesso2, msg2 = automacao.etapa5_clicar_avancar()
-                            if not sucesso2:
-                                _encerrar_automacao_pap(sessao_id, dados.get('bo_usuario_id'), telefone)
-                                def _sync_avancar_err():
-                                    s = SessaoWhatsapp.objects.get(id=sessao_id)
-                                    s.etapa = 'inicial'
-                                    s.dados_temp = {}
-                                    s.save()
-                                    WhatsAppService().enviar_mensagem_texto(telefone, f"❌ Erro ao avançar: {msg2}\n\nDigite *VENDER* para tentar novamente.")
-                                _executar_ops_django_sync(_sync_avancar_err)
-                            else:
-                                def enviar(m):
-                                    def _():
-                                        try:
-                                            WhatsAppService().enviar_mensagem_texto(telefone, m)
-                                        except Exception as e:
-                                            logger.error(f"[VENDA PAP] Erro ao enviar: {e}")
-                                    _executar_ops_django_sync(_)
-                                def resetar():
-                                    def _():
-                                        try:
-                                            s = SessaoWhatsapp.objects.get(id=sessao_id)
-                                            s.etapa = 'inicial'
-                                            s.dados_temp = {}
-                                            s.save()
-                                        except Exception:
-                                            pass
-                                        from crm_app.pool_bo_pap import liberar_bo
-                                        liberar_bo(dados.get('bo_usuario_id'), telefone)
-                                    _executar_ops_django_sync(_)
-                                _executar_venda_pap_etapa6_em_diante(
-                                    telefone, sessao_id, dados, automacao,
-                                    ctx.get('vendedor_matricula') or dados.get('matricula_pap'),
-                                    ctx.get('vendedor_id') or dados.get('vendedor_id'),
-                                    ctx.get('vendedor_nome') or dados.get('vendedor_nome', ''),
-                                    dados.get('bo_usuario_id'),
-                                    enviar, resetar,
-                                )
-                    elif action == 'selecionar_endereco':
-                        idx = cmd.get('idx', 1)
-                        cep, numero, ref = cmd.get('cep', ''), cmd.get('numero', ''), cmd.get('referencia', '')
-                        sucesso, msg = automacao.etapa2_selecionar_endereco_instalacao(idx)
-                        dados = _run_sync_returning(lambda: (SessaoWhatsapp.objects.get(id=sessao_id).dados_temp or {}))
-                        if not sucesso:
-                            def _sync_sel_err():
-                                WhatsAppService().enviar_mensagem_texto(telefone, f"❌ {msg}\n\nDigite outro número ou *CANCELAR*.")
-                            _executar_ops_django_sync(_sync_sel_err)
-                        else:
-                            sucesso2, msg2, extra2 = automacao.etapa2_preencher_referencia_e_continuar(cep, numero, ref)
-                            # Encerrar automação no worker thread (não dentro do sync) para evitar "Cannot switch to a different thread"
-                            if not sucesso2 and extra2 != "POSSE_ENCONTRADA" and extra2 != "INDISPONIVEL_TECNICO":
-                                _encerrar_automacao_pap(sessao_id, dados.get('bo_usuario_id'), telefone)
-                            worker_t0 = cmd.get('worker_t0')
-                            def _sync_sel_resposta():
-                                import time
-                                sess = SessaoWhatsapp.objects.get(id=sessao_id)
-                                if not sucesso2:
-                                    if extra2 == "POSSE_ENCONTRADA":
-                                        sess.etapa = 'venda_posse_consultar_outro'
-                                        sess.save()
-                                        WhatsAppService().enviar_mensagem_texto(telefone, msg2 + "\n\nDigite outro *CEP* (8 dígitos) ou *CONCLUIR* para sair.")
-                                    elif extra2 == "INDISPONIVEL_TECNICO":
-                                        sess.etapa = 'venda_indisponivel_voltar'
-                                        sess.save()
-                                        WhatsAppService().enviar_mensagem_texto(telefone, msg2 + "\n\nDigite outro *CEP* (8 dígitos) ou *CONCLUIR* para sair.")
-                                    else:
-                                        sess.etapa = 'inicial'
-                                        sess.dados_temp = {}
-                                        sess.save()
-                                        WhatsAppService().enviar_mensagem_texto(telefone, f"❌ {msg2}\n\nDigite *VENDER* para tentar novamente.")
-                                elif isinstance(extra2, dict) and extra2.get('_codigo') == 'COMPLEMENTOS':
-                                    with _automacoes_lock:
-                                        ctx_up = _automacoes_pap_ativas.get(sessao_id) or {}
-                                        ctx_up['phase'] = 'viabilidade_complemento'
-                                        ctx_up['dados'] = dados
-                                        ctx_up['cmd_queue'] = cmd_queue
-                                        _automacoes_pap_ativas[sessao_id] = ctx_up
-                                    lista = extra2.get('lista', [])
-                                    sess.etapa = 'venda_selecionar_complemento'
-                                    sess.dados_temp = {
-                                        **dados,
-                                        'viabilidade_lista_complementos': lista,
-                                        'pap_replay_endereco_idx': cmd.get('idx', dados.get('pap_replay_endereco_idx')),
-                                    }
-                                    sess.save()
-                                    linha = "\n".join(f"  {p['indice']} - {p['texto']}" for p in lista)
-                                    WhatsAppService().enviar_mensagem_texto(telefone, f"📋 *Complementos encontrados:*\n\n{linha}\n\nDigite *0* ou *SEM COMPLEMENTO* se não tiver, ou o *número* do complemento (ex: 1, 2, 3):")
-                                else:
-                                    dados_sel = {**dados, 'pap_replay_endereco_idx': cmd.get('idx', 1)}
-                                    with _automacoes_lock:
-                                        _automacoes_pap_ativas[sessao_id] = {
-                                            'automacao': automacao, 'phase': 'venda',
-                                            'dados': dados_sel, 'bo_usuario_id': dados_sel.get('bo_usuario_id'), 'telefone': telefone,
-                                            'vendedor_id': dados_sel.get('vendedor_id'), 'vendedor_matricula': dados_sel.get('matricula_pap'),
-                                            'vendedor_nome': dados_sel.get('vendedor_nome', ''), 'cmd_queue': cmd_queue,
-                                        }
-                                    sess.etapa = 'venda_cpf'
-                                    sess.dados_temp = dados_sel
-                                    sess.save()
-                                    protocolo = automacao.dados_pedido.get('protocolo', '')
-                                    msg_ok = "✅ Endereço disponível!" + (f"\n📋 Protocolo: {protocolo}" if protocolo else "")
-                                    elapsed = (time.monotonic() - worker_t0) if worker_t0 is not None else 0
-                                    msg_ok += "\n\n⏱ _%.1fs_" % round(elapsed, 1)
-                                    WhatsAppService().enviar_mensagem_texto(telefone, msg_ok + "\n\n📋 *ETAPA 2: CLIENTE*\n\nDigite o *CPF* do cliente:")
-                            _executar_ops_django_sync(_sync_sel_resposta)
-                    elif action == 'modal_posse_voltar':
-                        cep_novo = cmd.get('cep_novo', '')
-                        automacao.etapa2_modal_posse_clicar_consultar_outro()
-                        def _sync_modal_posse():
-                            sess = SessaoWhatsapp.objects.get(id=sessao_id)
-                            dados = sess.dados_temp or {}
-                            dados['cep'] = cep_novo
-                            sess.etapa = 'venda_numero'
-                            sess.dados_temp = dados
-                            sess.save()
-                            with _automacoes_lock:
-                                if sessao_id in _automacoes_pap_ativas:
-                                    _automacoes_pap_ativas[sessao_id]['dados'] = dados
-                            WhatsAppService().enviar_mensagem_texto(telefone, f"✅ CEP: *{cep_novo}*\n\nDigite o *número* do endereço:\n(ou digite *SN* se não houver número)")
-                        _executar_ops_django_sync(_sync_modal_posse)
-                    elif action == 'modal_indisponivel_voltar':
-                        cep_novo = cmd.get('cep_novo', '')
-                        automacao.etapa2_modal_indisponivel_clicar_voltar()
-                        def _sync_modal_indisp():
-                            sess = SessaoWhatsapp.objects.get(id=sessao_id)
-                            dados = sess.dados_temp or {}
-                            dados['cep'] = cep_novo
-                            sess.etapa = 'venda_numero'
-                            sess.dados_temp = dados
-                            sess.save()
-                            with _automacoes_lock:
-                                if sessao_id in _automacoes_pap_ativas:
-                                    _automacoes_pap_ativas[sessao_id]['dados'] = dados
-                            WhatsAppService().enviar_mensagem_texto(telefone, f"✅ CEP: *{cep_novo}*\n\nDigite o *número* do endereço:\n(ou digite *SN* se não houver número)")
-                        _executar_ops_django_sync(_sync_modal_indisp)
-                    elif action == 'selecionar_complemento':
-                        escolha = cmd.get('escolha', '')  # '0' ou 'sem' ou número
-                        cep, numero = cmd.get('cep', ''), cmd.get('numero', '')
-                        dados = _run_sync_returning(lambda: (SessaoWhatsapp.objects.get(id=sessao_id).dados_temp or {}))
-                        if escolha.upper() in ("0", "SEM", "SEM COMPLEMENTO", "NAO", "NÃO", "N"):
-                            sucesso, msg = automacao.etapa2_selecionar_sem_complemento()
-                        elif escolha.isdigit():
-                            sucesso, msg = automacao.etapa2_selecionar_complemento(int(escolha))
-                        else:
-                            sucesso, msg = False, "Opção inválida"
-                        if not sucesso:
-                            def _sync_comp_err():
-                                lista = dados.get('viabilidade_lista_complementos', [])
-                                linha = "\n".join(f"  {p['indice']} - {p['texto']}" for p in lista)
-                                WhatsAppService().enviar_mensagem_texto(telefone, f"❌ {msg}\n\nDigite *0* ou *SEM COMPLEMENTO*, ou o número (ex: 1)\n\n{linha}")
-                            _executar_ops_django_sync(_sync_comp_err)
-                        else:
-                            sucesso2, msg2, extra2 = automacao.etapa2_clicar_avancar_apos_complemento(cep, numero)
-                            if not sucesso2 and extra2 != "POSSE_ENCONTRADA" and extra2 != "INDISPONIVEL_TECNICO":
-                                _encerrar_automacao_pap(sessao_id, dados.get('bo_usuario_id'), telefone)
-                            def _sync_comp_resposta():
-                                sess = SessaoWhatsapp.objects.get(id=sessao_id)
-                                if not sucesso2:
-                                    if extra2 == "POSSE_ENCONTRADA":
-                                        sess.etapa = 'venda_posse_consultar_outro'
-                                        sess.save()
-                                        WhatsAppService().enviar_mensagem_texto(telefone, msg2 + "\n\nDigite outro *CEP* (8 dígitos) ou *CONCLUIR* para sair.")
-                                    elif extra2 == "INDISPONIVEL_TECNICO":
-                                        sess.etapa = 'venda_indisponivel_voltar'
-                                        sess.save()
-                                        WhatsAppService().enviar_mensagem_texto(telefone, msg2 + "\n\nDigite outro *CEP* (8 dígitos) ou *CONCLUIR* para sair.")
-                                    else:
-                                        sess.etapa = 'inicial'
-                                        sess.dados_temp = {}
-                                        sess.save()
-                                        WhatsAppService().enviar_mensagem_texto(telefone, f"❌ {msg2}\n\nDigite *VENDER* para tentar novamente.")
-                                else:
-                                    dados_comp = {**dados, 'pap_replay_complemento_escolha': (escolha or '').strip()}
-                                    with _automacoes_lock:
-                                        _automacoes_pap_ativas[sessao_id] = {
-                                            'automacao': automacao, 'phase': 'venda',
-                                            'dados': dados_comp, 'bo_usuario_id': dados_comp.get('bo_usuario_id'), 'telefone': telefone,
-                                            'vendedor_id': dados_comp.get('vendedor_id'), 'vendedor_matricula': dados_comp.get('matricula_pap'),
-                                            'vendedor_nome': dados_comp.get('vendedor_nome', ''), 'cmd_queue': cmd_queue,
-                                        }
-                                    sess.etapa = 'venda_cpf'
-                                    sess.dados_temp = dados_comp
-                                    sess.save()
-                                    protocolo = automacao.dados_pedido.get('protocolo', '')
-                                    msg_ok = "✅ Endereço disponível!" + (f"\n📋 Protocolo: {protocolo}" if protocolo else "")
-                                    worker_t0 = cmd.get('worker_t0')
-                                    if worker_t0 is not None:
-                                        import time
-                                        elapsed = time.monotonic() - worker_t0
-                                        msg_ok += "\n\n⏱ _%.1fs_" % round(elapsed, 1)
-                                    WhatsAppService().enviar_mensagem_texto(telefone, msg_ok + "\n\n📋 *ETAPA 2: CLIENTE*\n\nDigite o *CPF* do cliente:")
-                            _executar_ops_django_sync(_sync_comp_resposta)
-                except Exception as e:
-                    logger.exception(f"[PAP Worker] Erro ao processar comando: {e}")
-                    err_msg = str(e)
-                    retry_count = cmd.get('_retry_count', 0)
-                    if retry_count < 1:
-                        try:
-                            cmd_retry = {**cmd, '_retry_count': retry_count + 1}
-                            cmd_queue.put(cmd_retry)
-                            logger.info("[PAP Worker] Repetindo comando automaticamente (tentativa %s)", retry_count + 2)
-                        except Exception:
-                            pass
-                        else:
-                            continue
-                    def _sync_send_error():
-                        try:
-                            from crm_app.models import SessaoWhatsapp
-                            sess = SessaoWhatsapp.objects.get(id=sessao_id)
-                            d = dict(sess.dados_temp or {})
-                            d['_ultimo_cmd_erro'] = cmd
-                            sess.dados_temp = d
-                            sess.etapa = 'venda_erro_retry'
-                            sess.save()
-                            with _automacoes_lock:
-                                if sessao_id in _automacoes_pap_ativas:
-                                    _automacoes_pap_ativas[sessao_id]['dados'] = d
-                            err_str = err_msg.lower()
-                            if "timeout" in err_str or "timed out" in err_str:
-                                msg_erro = (
-                                    "⏱ O site está demorando para responder na etapa atual.\n\n"
-                                    "Seus dados foram salvos. Digite *REPETIR* para tentar novamente ou *CANCELAR* para sair."
-                                )
-                            else:
-                                msg_erro = (
-                                    f"❌ Ocorreu um erro: {err_msg}\n\n"
-                                    "Seus dados foram salvos. Digite *REPETIR* para tentar a última etapa novamente ou *CANCELAR* para sair."
-                                )
-                            WhatsAppService().enviar_mensagem_texto(telefone, msg_erro)
-                        except Exception as sync_err:
-                            logger.warning("[PAP Worker] Erro ao salvar sessão/notificar: %s", sync_err)
-                            try:
-                                WhatsAppService().enviar_mensagem_texto(
-                                    telefone,
-                                    f"❌ Erro: {err_msg}\n\nDigite *VENDER* para tentar novamente."
-                                )
-                            except Exception:
-                                pass
-                    try:
-                        _executar_ops_django_sync(_sync_send_error)
-                    except Exception:
-                        pass
 
         def consultar_viabilidade_thread(cmd_queue):
             """Executa viabilidade e, se automação ativa, entra no loop do worker (mesma thread = sem erro Playwright)."""
@@ -5435,7 +4703,7 @@ def _processar_etapa_venda(telefone: str, mensagem: str, sessao, etapa: str, web
                         sessao.save()
                         WhatsAppService().enviar_mensagem_texto(telefone, msg_multi)
                     _executar_ops_django_sync(_multi_enderecos)
-                    _pap_worker_loop(cmd_queue, sessao.id, telefone, bo_id)
+                    _pap_worker_loop(cmd_queue, sessao.id, telefone, bo_id, whatsapp_service_cls=WhatsAppService, executar_ops_sync=_executar_ops_django_sync, run_sync_returning=_run_sync_returning)
                 elif isinstance(extra, dict) and extra.get('_codigo') == 'COMPLEMENTOS':
                     lista = extra.get('lista', [])
                     with _automacoes_lock:
@@ -5449,7 +4717,7 @@ def _processar_etapa_venda(telefone: str, mensagem: str, sessao, etapa: str, web
                         sessao.save()
                         WhatsAppService().enviar_mensagem_texto(telefone, msg_comp)
                     _executar_ops_django_sync(_complementos)
-                    _pap_worker_loop(cmd_queue, sessao.id, telefone, bo_id)
+                    _pap_worker_loop(cmd_queue, sessao.id, telefone, bo_id, whatsapp_service_cls=WhatsAppService, executar_ops_sync=_executar_ops_django_sync, run_sync_returning=_run_sync_returning)
                 elif extra == "POSSE_ENCONTRADA":
                     with _automacoes_lock:
                         _automacoes_pap_ativas[sessao.id] = {'automacao': automacao, 'phase': 'viabilidade_posse', 'bo_usuario_id': bo_id, 'telefone': telefone, 'cmd_queue': cmd_queue}
@@ -5461,7 +4729,7 @@ def _processar_etapa_venda(telefone: str, mensagem: str, sessao, etapa: str, web
                         sessao.save()
                         WhatsAppService().enviar_mensagem_texto(telefone, msg_posse)
                     _executar_ops_django_sync(_posse)
-                    _pap_worker_loop(cmd_queue, sessao.id, telefone, bo_id)
+                    _pap_worker_loop(cmd_queue, sessao.id, telefone, bo_id, whatsapp_service_cls=WhatsAppService, executar_ops_sync=_executar_ops_django_sync, run_sync_returning=_run_sync_returning)
                 elif extra == "INDISPONIVEL_TECNICO":
                     with _automacoes_lock:
                         _automacoes_pap_ativas[sessao.id] = {'automacao': automacao, 'phase': 'viabilidade_indisponivel', 'bo_usuario_id': bo_id, 'telefone': telefone, 'cmd_queue': cmd_queue}
@@ -5473,7 +4741,7 @@ def _processar_etapa_venda(telefone: str, mensagem: str, sessao, etapa: str, web
                         sessao.save()
                         WhatsAppService().enviar_mensagem_texto(telefone, msg_indisp)
                     _executar_ops_django_sync(_indisponivel)
-                    _pap_worker_loop(cmd_queue, sessao.id, telefone, bo_id)
+                    _pap_worker_loop(cmd_queue, sessao.id, telefone, bo_id, whatsapp_service_cls=WhatsAppService, executar_ops_sync=_executar_ops_django_sync, run_sync_returning=_run_sync_returning)
                 elif sucesso:
                     # Viabilidade realmente concluída (endereço único ou já escolhido)
                     with _automacoes_lock:
@@ -5495,7 +4763,7 @@ def _processar_etapa_venda(telefone: str, mensagem: str, sessao, etapa: str, web
                         sessao.save()
                         WhatsAppService().enviar_mensagem_texto(telefone, msg_viab)
                     _executar_ops_django_sync(_ok_viabilidade)
-                    _pap_worker_loop(cmd_queue, sessao.id, telefone, bo_id)
+                    _pap_worker_loop(cmd_queue, sessao.id, telefone, bo_id, whatsapp_service_cls=WhatsAppService, executar_ops_sync=_executar_ops_django_sync, run_sync_returning=_run_sync_returning)
                 else:
                     automacao._fechar_sessao()
                     texto = f"❌ Endereço indisponível. Motivo: {msg}\n\nDigite *VENDER* para tentar novamente."
