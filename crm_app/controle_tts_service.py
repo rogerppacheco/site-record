@@ -44,16 +44,23 @@ def controle_tts_listar_ordenado():
         .distinct()
     )
     matriculas = list(matriculas_qs)
-    filtro_situacao_valida = Q(situacao__in=SITUACOES_VENDA_VALIDA_OSAB)
+    if not matriculas:
+        return []
+
+    ultimas_qs = (
+        ImportacaoOsab.objects.filter(
+            matricula_vendedor__in=matriculas,
+            situacao__in=SITUACOES_VENDA_VALIDA_OSAB,
+            data_abertura__isnull=False,
+        )
+        .values("matricula_vendedor")
+        .annotate(ultima=Max("data_abertura"))
+    )
+    mapa_ultimas = {row["matricula_vendedor"]: row["ultima"] for row in ultimas_qs}
+
     resultado = []
     for mat in matriculas:
-        ultima = (
-            ImportacaoOsab.objects.filter(matricula_vendedor=mat)
-            .filter(filtro_situacao_valida)
-            .filter(data_abertura__isnull=False)
-            .aggregate(Max("data_abertura"))
-        )
-        ultima_venda = ultima.get("data_abertura__max")
+        ultima_venda = mapa_ultimas.get(mat)
         if ultima_venda is not None:
             if hasattr(ultima_venda, "date"):
                 ultima_venda = ultima_venda.date()
