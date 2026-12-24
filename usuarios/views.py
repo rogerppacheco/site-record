@@ -15,6 +15,7 @@ from crm_app.whatsapp_service import WhatsAppService
 from datetime import datetime
 import logging
 import re
+import secrets
 import openpyxl
 
 from .models import Usuario, Perfil, PermissaoPerfil, CredencialRoboPAP
@@ -538,7 +539,8 @@ class UsuarioViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=['delete'], url_path='excluir-definitivo')
     def excluir_definitivo(self, request, pk=None):
         """
-        Exclui definitivamente o usuário e registros relacionados (FK) existentes no banco.
+        Soft-delete com anonimização LGPD do usuário, preservando vendas e histórico vinculado.
+        Mantém URL/método DELETE /usuarios/<id>/excluir-definitivo/ para compatibilidade do frontend.
         Disponível apenas para superusuário.
         """
         if not request.user.is_superuser:
@@ -555,58 +557,81 @@ class UsuarioViewSet(viewsets.ModelViewSet):
             )
 
         usuario_id = usuario.id
-        deletados_relacionados = 0
 
         try:
             with transaction.atomic():
-                with connection.cursor() as cursor:
-                    cursor.execute(
-                        """
-                        SELECT
-                            tc.table_schema,
-                            tc.table_name,
-                            kcu.column_name
-                        FROM information_schema.table_constraints tc
-                        JOIN information_schema.key_column_usage kcu
-                          ON tc.constraint_name = kcu.constraint_name
-                         AND tc.table_schema = kcu.table_schema
-                        JOIN information_schema.constraint_column_usage ccu
-                          ON ccu.constraint_name = tc.constraint_name
-                         AND ccu.table_schema = tc.table_schema
-                        WHERE tc.constraint_type = 'FOREIGN KEY'
-                          AND tc.table_schema = current_schema()
-                          AND ccu.table_schema = current_schema()
-                          AND ccu.table_name = 'usuarios_usuario'
-                          AND ccu.column_name = 'id'
-                        ORDER BY tc.table_schema, tc.table_name
-                        """
-                    )
-                    referencias = cursor.fetchall()
+                # Acesso e credenciais Django
+                usuario.is_active = False
+                usuario.is_staff = False
+                usuario.is_superuser = False
+                usuario.set_unusable_password()
 
-                    for schema_name, table_name, column_name in referencias:
-                        tabela = f'{connection.ops.quote_name(schema_name)}.{connection.ops.quote_name(table_name)}'
-                        coluna = connection.ops.quote_name(column_name)
-                        cursor.execute(f"DELETE FROM {tabela} WHERE {coluna} = %s", [usuario_id])
-                        deletados_relacionados += cursor.rowcount or 0
+                # Identificadores únicos (cpf=None evita colisão de UNIQUE em múltiplas anonimizações)
+                usuario.username = f"anonimizado_{usuario.id}_{secrets.token_hex(3)}"
+                usuario.cpf = None
 
-                    # DELETE direto no SQL: evita o collector do Django, que faria SET_NULL/CASCADE em
-                    # *todos* os modelos registrados — inclusive tabelas ausentes no banco (ex.: outro
-                    # deploy/migration), o que gera erro mesmo após limpar FKs reais em information_schema.
-                    utable = connection.ops.quote_name(Usuario._meta.db_table)
-                    cursor.execute(f"DELETE FROM {utable} WHERE {connection.ops.quote_name('id')} = %s", [usuario_id])
+                # Nome e e-mail anonimizados
+                usuario.first_name = "Usuário"
+                usuario.last_name = f"Removido #{usuario.id}"
+                usuario.email = ""
+
+                # Contatos, dados bancários e credenciais externas
+                usuario.tel_whatsapp = None
+                usuario.tel_whatsapp_2 = None
+                usuario.tel_whatsapp_3 = None
+                usuario.chave_pix = None
+                usuario.nome_da_conta = None
+                usuario.matricula_pap = None
+                usuario.senha_pap = None
+                usuario.brpronto_login = None
+                usuario.brpronto_senha = None
+                usuario.brpronto_dominio = None
+
+                # Flags de autorização, automação, presença e financeiro
+                usuario.autorizar_venda_sem_auditoria = False
+                usuario.autorizar_venda_automatica = False
+                usuario.autorizar_analise_credito_wpp = False
+                usuario.autorizar_inclusao_wpp = False
+                usuario.autorizado_chamar_no_bot = False
+                usuario.autorizar_historico_pap = False
+                usuario.autorizar_consulta_bio_wpp = False
+                usuario.login_pap_disponivel_para_automacao = False
+                usuario.pap_automacao_vender = False
+                usuario.pap_automacao_credito = False
+                usuario.pap_automacao_pedido = False
+                usuario.pap_automacao_status = False
+                usuario.brpronto_disponivel_para_automacao = False
+                usuario.pode_gestao_acessos = False
+                usuario.pode_importar_nio_terceiros = False
+                usuario.participa_controle_presenca = False
+                usuario.vendedor_solo = False
+                usuario.recebe_selfie_presenca = False
+                usuario.recebe_adiantamento_cnpj = False
+                usuario.recebe_adiantamento_sabado = False
+                usuario.obriga_troca_senha = False
+
+                usuario.save()
+                usuario.groups.clear()
+                usuario.user_permissions.clear()
 
         except Exception:
-            logger.exception("Erro ao excluir definitivamente usuario_id=%s", usuario_id)
+            logger.exception("Erro ao anonimizar (soft-delete) usuario_id=%s", usuario_id)
             return Response(
-                {'detail': 'Erro interno ao excluir definitivamente o usuário.'},
+                {'detail': 'Erro interno ao anonimizar o usuário.'},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR
             )
 
+        logger.info(
+            "Usuario anonimizado (LGPD soft-delete): usuario_id=%s por actor_id=%s",
+            usuario_id,
+            request.user.id,
+        )
         return Response(
             {
-                'status': 'excluido_definitivamente',
+                'status': 'anonimizado',
                 'usuario_id': usuario_id,
-                'registros_relacionados_removidos': deletados_relacionados,
+                'vendas_preservadas': True,
+                'registros_relacionados_removidos': 0,
             },
             status=status.HTTP_200_OK
         )

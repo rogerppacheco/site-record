@@ -52,6 +52,7 @@ jobs:
           python manage.py test \
             gestao_equipes \
             usuarios.tests.test_usuario_model \
+            usuarios.tests.test_excluir_definitivo_lgpd \
             crm_app.tests.test_controle_tts_service \
             crm_app.tests.test_f821_regressions \
             crm_app.tests.test_scheduler_lock \
