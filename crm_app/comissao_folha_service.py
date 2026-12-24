@@ -3,9 +3,56 @@
 Serviço de cálculo da folha de comissão no formato Excel (REGRAS_FAIXAS + REGRAS_VENDEDORES).
 Mapeamento: plano.nome + tipo_cliente (+ cidade especial) -> chave de exibição na folha.
 """
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from collections import defaultdict
 from datetime import date, datetime
+
+_CENTAVO = Decimal('0.01')
+_ZERO = Decimal('0')
+
+
+def _to_decimal(valor, default: Decimal = _ZERO) -> Decimal:
+    """Converte valor monetário para Decimal evitando ruído binário de float."""
+    if valor is None or isinstance(valor, bool):
+        return default
+    if isinstance(valor, Decimal):
+        return valor
+    try:
+        return Decimal(str(valor))
+    except (InvalidOperation, ValueError, TypeError):
+        return default
+
+
+def _quantize_money(valor) -> Decimal:
+    """Arredonda valor monetário para 2 casas decimais (ROUND_HALF_UP)."""
+    return _to_decimal(valor).quantize(_CENTAVO, rounding=ROUND_HALF_UP)
+
+
+def _to_float_money(valor) -> float:
+    """Fronteira de saída JSON/Excel: quantiza em Decimal(0.01) e converte para float."""
+    return float(_quantize_money(valor))
+
+
+def _norm_os(val) -> str | None:
+    if val is None or (isinstance(val, str) and not val.strip()):
+        return None
+    s = str(val).strip()
+    # Remover prefixos comuns (OS-, OS, etc.) para cruzar com base churn
+    for prefix in ('OS-', 'OS', 'os-', 'os'):
+        if s.upper().startswith(prefix) and len(s) > len(prefix):
+            s = s[len(prefix):].strip()
+            break
+    if not s:
+        return None
+    return s.zfill(8) if len(s) <= 8 else s
+
+
+def _norm_os_variantes(val) -> set:
+    """Retorna variantes normalizadas da O.S. para match (com e sem zeros à esquerda)."""
+    n = _norm_os(val)
+    if not n:
+        return set()
+    return {n, n.lstrip('0') or '0'}
 
 # Chaves de exibição/agregação na Gestão de Comissionamento (ordem da tabela).
 CHAVES_PLANO = [
@@ -339,7 +386,7 @@ def estimar_comissao_instaladas_vendedor(
     usar_manual = bool(config and getattr(config, 'usar_valor_manual', False))
     cidades_cache = carregar_cidades_oferta_especial()
 
-    total = 0.0
+    total = _ZERO
     for venda in vendas:
         plano = getattr(venda, 'plano', None)
         if not plano:
@@ -364,8 +411,8 @@ def estimar_comissao_instaladas_vendedor(
         )
         if valor is None:
             valor = get_valor_comissao_plano(plano, tipo_cliente)
-        total += float(valor or 0)
-    return total
+        total += _to_decimal(valor)
+    return _to_float_money(total)
 
 
 def get_valor_from_faixa(regra_faixa, chave):
@@ -528,19 +575,21 @@ def valor_adiantamento_exibicao_folha(
         )
 
         pago = valor_pago_adiantamento_sabado_venda(venda)
-        if pago > 0:
-            comp = float(complemento_sabado or 0)
-            if comp != 0 and origem in ('sabado', 'sabado_quitado_instalacao'):
-                return round(pago + comp, 2)
-            if origem == 'sabado_pendente' or comp == 0:
-                return pago
-            return round(pago + comp, 2)
+        pago_d = _to_decimal(pago)
+        if pago_d > _ZERO:
+            comp_d = _to_decimal(complemento_sabado)
+            if comp_d != _ZERO and origem in ('sabado', 'sabado_quitado_instalacao'):
+                return _to_float_money(pago_d + comp_d)
+            if origem == 'sabado_pendente' or comp_d == _ZERO:
+                return _to_float_money(pago_d)
+            return _to_float_money(pago_d + comp_d)
     if origem == 'esteira_comissao':
         vid = getattr(venda, 'pk', None) or getattr(venda, 'id', None)
         if valores_esteira_lancamento and vid is not None:
             val_lanc = valores_esteira_lancamento.get(int(vid))
-            if val_lanc is not None and float(val_lanc) > 0:
-                return float(val_lanc)
+            val_lanc_d = _to_decimal(val_lanc)
+            if val_lanc is not None and val_lanc_d > _ZERO:
+                return _to_float_money(val_lanc_d)
     return valor_comissao_tabela_adiantamento(
         venda,
         faixa_adiantamento,
@@ -765,7 +814,8 @@ def get_valor_manual(config, chave, plano=None, matriz_cache=None, tipo_cliente:
         '1GB_CNPJ': getattr(config, 'valor_1gb_cnpj_manual', None),
     }
     v = m.get(chave_lookup)
-    return float(v) if v is not None and float(v) > 0 else None
+    v_dec = _to_decimal(v)
+    return _to_float_money(v_dec) if v is not None and v_dec > _ZERO else None
 
 
 def origem_adiantamento_comissao_venda(venda) -> str | None:
@@ -848,9 +898,10 @@ def valor_comissao_linha_extrato(
         val = None
         if origem in ('sabado', 'sabado_quitado_instalacao', 'sabado_pendente'):
             pago = valor_pago_adiantamento_sabado_venda(venda)
-            if pago > 0:
-                comp = float(complemento_sabado or 0)
-                val = round(pago + comp, 2) if comp and origem != 'sabado_pendente' else pago
+            pago_d = _to_decimal(pago)
+            if pago_d > _ZERO:
+                comp_d = _to_decimal(complemento_sabado)
+                val = _to_float_money(pago_d + comp_d) if comp_d != _ZERO and origem != 'sabado_pendente' else _to_float_money(pago_d)
         base = 'antecipada' if comissao_ja_adiantada_venda(venda) else 'referencia'
         return val, label_tipo_comissao_extrato(base, origem), base
 
@@ -885,16 +936,16 @@ def valor_comissao_linha_extrato(
             cidades_especiais_cache=cidades_especiais_cache,
         )
         base = 'churn'
-        return (float(vu) if vu is not None else tabela), label_tipo_comissao_extrato(base, origem), base
+        return (_to_float_money(vu) if vu is not None else tabela), label_tipo_comissao_extrato(base, origem), base
 
     if instalada_na_folha:
         if comissao_ja_adiantada_venda(venda):
             base = 'antecipada'
             label = label_tipo_comissao_extrato(base, origem)
-            comp = float(complemento_sabado or 0)
-            if comp > 0 and origem in ('sabado', 'sabado_quitado_instalacao'):
+            comp_d = _to_decimal(complemento_sabado)
+            if comp_d > _ZERO and origem in ('sabado', 'sabado_quitado_instalacao'):
                 label = f'{label} (+ complemento faixa)'
-            elif comp < 0 and origem in ('sabado', 'sabado_quitado_instalacao'):
+            elif comp_d < _ZERO and origem in ('sabado', 'sabado_quitado_instalacao'):
                 label = f'{label} (ajuste rebaixa faixa)'
             return val_adiant, label, base
         vu = resolver_valor_comissao_venda(
@@ -910,7 +961,7 @@ def valor_comissao_linha_extrato(
         )
         if vu is not None:
             base = 'a_pagar'
-            return float(vu), label_tipo_comissao_extrato(base, origem), base
+            return _to_float_money(vu), label_tipo_comissao_extrato(base, origem), base
         base = 'referencia'
         return tabela, label_tipo_comissao_extrato(base, origem), base
 
@@ -943,26 +994,6 @@ def calcular_folha_mes(ano, mes, vendedor_id=None, use_effective_date_for_displa
     )
 
     User = get_user_model()
-
-    def _norm_os(val):
-        if val is None or (isinstance(val, str) and not val.strip()):
-            return None
-        s = str(val).strip()
-        # Remover prefixos comuns (OS-, OS, etc.) para cruzar com base churn
-        for prefix in ('OS-', 'OS', 'os-', 'os'):
-            if s.upper().startswith(prefix) and len(s) > len(prefix):
-                s = s[len(prefix):].strip()
-                break
-        if not s:
-            return None
-        return s.zfill(8) if len(s) <= 8 else s
-
-    def _norm_os_variantes(val):
-        """Retorna variantes da O.S. para match (com zeros, sem zeros)."""
-        n = _norm_os(val)
-        if not n:
-            return set()
-        return {n, n.lstrip('0') or '0'}
 
     ano_mes = ano * 100 + mes
     mes_ant = (ano * 100 + mes - 1) if mes > 1 else ((ano - 1) * 100 + 12)
@@ -1210,7 +1241,7 @@ def calcular_folha_mes(ano, mes, vendedor_id=None, use_effective_date_for_displa
             cidades_especiais_cache=cidades_especiais_cache,
         )
         complemento_por_venda = resumo_complemento_sab.get('por_venda') or {}
-        complemento_sabado_total = Decimal(str(resumo_complemento_sab.get('total_complemento') or 0))
+        complemento_sabado_total = _quantize_money(resumo_complemento_sab.get('total_complemento'))
 
         # Por plano (chave): qtd a pagar, qtd antecipada (esteira), total já adiantado (pago sábado / esteira)
         por_plano = defaultdict(
@@ -1220,19 +1251,19 @@ def calcular_folha_mes(ano, mes, vendedor_id=None, use_effective_date_for_displa
                 'valor_unit': None,
                 'label': None,
                 'chave_banda': None,
-                'total': 0.0,
-                'total_antecipado': 0.0,
-                'total_complemento_sabado': 0.0,
+                'total': _ZERO,
+                'total_antecipado': _ZERO,
+                'total_complemento_sabado': _ZERO,
             }
         )
-        comissao_total_geral = Decimal('0')
+        comissao_total_geral = _ZERO
         qtd_adiant_sem_chave_excel = 0
-        valor_adiant_sem_chave_excel = 0.0
+        valor_adiant_sem_chave_excel = _ZERO
         info_adiantamento_origem = {
-            'adiantamento_sabado': {'quantidade': 0, 'valor_total': 0.0},
-            'adiantamento_sabado_quitado_instalacao': {'quantidade': 0, 'valor_total': 0.0},
-            'adiantamento_esteira_instalados': {'quantidade': 0, 'valor_total': 0.0},
-            'adiantamento_nao_classificado': {'quantidade': 0, 'valor_total': 0.0},
+            'adiantamento_sabado': {'quantidade': 0, 'valor_total': _ZERO},
+            'adiantamento_sabado_quitado_instalacao': {'quantidade': 0, 'valor_total': _ZERO},
+            'adiantamento_esteira_instalados': {'quantidade': 0, 'valor_total': _ZERO},
+            'adiantamento_nao_classificado': {'quantidade': 0, 'valor_total': _ZERO},
         }
         from crm_app.services.cnpj_mei_service import (
             CLASSIFICACAO_MEI,
@@ -1274,27 +1305,28 @@ def calcular_folha_mes(ano, mes, vendedor_id=None, use_effective_date_for_displa
                 qtd_cpf_total += 1
             if comissao_ja_adiantada_venda(v):
                 o_ant = origem_adiantamento_comissao_venda(v) or 'esteira_comissao'
-                comp_v = float((complemento_por_venda.get(v.id) or {}).get('complemento') or 0)
+                comp_v = _to_decimal((complemento_por_venda.get(v.id) or {}).get('complemento'))
                 va = valor_adiantamento_exibicao_folha(
                     v,
                     faixa_adiantamento,
                     chave_banda,
                     o_ant,
-                    complemento_sabado=comp_v,
+                    complemento_sabado=float(comp_v),
                     valores_esteira_lancamento=valores_esteira_lanc,
                     matriz_cache=matriz_cache,
                 )
+                va_dec = _to_decimal(va)
                 if chave:
                     por_plano[chave]['qtd_antecipada'] += 1
                     if o_ant in ('sabado', 'sabado_quitado_instalacao'):
-                        pago_v = valor_pago_adiantamento_sabado_venda(v, valores_pago_sabado_lanc)
+                        pago_v = _to_decimal(valor_pago_adiantamento_sabado_venda(v, valores_pago_sabado_lanc))
                         por_plano[chave]['total_antecipado'] += pago_v
                         por_plano[chave]['total_complemento_sabado'] += comp_v
                     else:
-                        por_plano[chave]['total_antecipado'] += float(va or 0)
+                        por_plano[chave]['total_antecipado'] += va_dec
                 else:
                     qtd_adiant_sem_chave_excel += 1
-                    valor_adiant_sem_chave_excel += va
+                    valor_adiant_sem_chave_excel += va_dec
                 if not chave:
                     chave_origem = 'adiantamento_nao_classificado'
                 else:
@@ -1307,10 +1339,10 @@ def calcular_folha_mes(ano, mes, vendedor_id=None, use_effective_date_for_displa
                     o = origem_adiantamento_comissao_venda(v) or 'esteira_comissao'
                     chave_origem = _map_origem.get(o, 'adiantamento_nao_classificado')
                 info_adiantamento_origem[chave_origem]['quantidade'] += 1
-                ref_val = float(va or 0)
+                ref_val_dec = va_dec
                 if o_ant in ('sabado', 'sabado_quitado_instalacao', 'sabado_pendente'):
-                    ref_val = valor_pago_adiantamento_sabado_venda(v, valores_pago_sabado_lanc)
-                info_adiantamento_origem[chave_origem]['valor_total'] += ref_val
+                    ref_val_dec = _to_decimal(valor_pago_adiantamento_sabado_venda(v, valores_pago_sabado_lanc))
+                info_adiantamento_origem[chave_origem]['valor_total'] += ref_val_dec
                 continue
             if not chave:
                 continue
@@ -1325,14 +1357,14 @@ def calcular_folha_mes(ano, mes, vendedor_id=None, use_effective_date_for_displa
                 venda=v,
                 cidades_especiais_cache=cidades_especiais_cache,
                 )
-            valor_unit = valor_unit if valor_unit is not None else 0
+            valor_unit_dec = _to_decimal(valor_unit)
             por_plano[chave]['qtd'] += 1
             if por_plano[chave]['qtd'] == 1:
-                por_plano[chave]['valor_unit'] = valor_unit
-            elif por_plano[chave]['valor_unit'] != valor_unit:
+                por_plano[chave]['valor_unit'] = valor_unit_dec
+            elif por_plano[chave]['valor_unit'] != valor_unit_dec:
                 por_plano[chave]['valor_unit'] = None
-            por_plano[chave]['total'] += valor_unit
-            comissao_total_geral += Decimal(str(valor_unit))
+            por_plano[chave]['total'] += valor_unit_dec
+            comissao_total_geral += valor_unit_dec
 
         # Grade fixa a partir de outubro. Antes disso, uma linha por plano cadastrado.
         labels = LABELS_CHAVE_PLANO
@@ -1355,28 +1387,31 @@ def calcular_folha_mes(ano, mes, vendedor_id=None, use_effective_date_for_displa
                     'valor_unit': None,
                     'label': None,
                     'chave_banda': None,
-                    'total': 0,
-                    'total_antecipado': 0.0,
-                    'total_complemento_sabado': 0.0,
+                    'total': _ZERO,
+                    'total_antecipado': _ZERO,
+                    'total_complemento_sabado': _ZERO,
                 },
             )
-            comp_plano = round(float(d.get('total_complemento_sabado', 0) or 0), 2)
-            pago_plano = round(float(d.get('total_antecipado', 0) or 0), 2)
+            comp_plano_d = _quantize_money(d.get('total_complemento_sabado'))
+            pago_plano_d = _quantize_money(d.get('total_antecipado'))
+            total_plano_d = _quantize_money(d.get('total'))
+            venda_sabado_d = _quantize_money(pago_plano_d + comp_plano_d)
+            valor_unit_out = _to_float_money(d['valor_unit']) if d['valor_unit'] is not None else None
             por_plano_lista.append({
                 'plano': d.get('label') or labels.get(chave, chave),
                 'qtd_instalada_a_pagar': d['qtd'],
                 'qtd_cnpj_mei': por_plano_cnpj_mei.get(chave, 0),
                 'qtd_antecipada': d.get('qtd_antecipada', 0),
-                'valor_total_antecipado': pago_plano,
-                'valor_total_complemento_sabado': comp_plano,
-                'valor_total_venda_sabado': round(pago_plano + comp_plano, 2),
+                'valor_total_antecipado': float(pago_plano_d),
+                'valor_total_complemento_sabado': float(comp_plano_d),
+                'valor_total_venda_sabado': float(venda_sabado_d),
                 'qtd_ja_pago': 0,
                 'qtd_churn_30': 0,
-                'valor_unitario_instalados': d['valor_unit'],
+                'valor_unitario_instalados': valor_unit_out,
                 'valor_unitario_churn': None,
-                'valor_total_instalados': round(d['total'], 2),
+                'valor_total_instalados': float(total_plano_d),
                 'valor_total_churn': 0,
-                'comissao_total': round(d['total'], 2),
+                'comissao_total': float(total_plano_d),
             })
 
         # Ajustes: descontos vêm dos lançamentos confirmados (Adiantamentos e Descontos / Confirmar Descontos) + config (INSS, etc.)
@@ -1389,7 +1424,7 @@ def calcular_folha_mes(ano, mes, vendedor_id=None, use_effective_date_for_displa
             if getattr(l, 'tipo', None) == 'BONUS_PREMIACAO':
                 motivo_bp = (l.descricao or '').strip() or 'Bônus/Premiação'
                 detalhes_bonus_lancamentos.append(
-                    {'motivo': motivo_bp, 'valor': float(l.valor)}
+                    {'motivo': motivo_bp, 'valor': _to_float_money(l.valor), '_valor_dec': _to_decimal(l.valor)}
                 )
                 continue
             if getattr(l, 'tipo', None) == 'ADIANTAMENTO_COMISSAO':
@@ -1439,28 +1474,33 @@ def calcular_folha_mes(ano, mes, vendedor_id=None, use_effective_date_for_displa
             # Boleto/antecipação/misto entram só pelo cálculo do mês (abaixo), não pelo lançamento automático
             if tipo_exibicao in ('boleto', 'antecipacao_instalacao', 'processamento_auto_misto'):
                 continue
-            total_descontos += l.valor
+            val_lanc_dec = _to_decimal(l.valor)
+            total_descontos += val_lanc_dec
             detalhes_descontos.append(
                 {
                     'motivo': motivo_limpo,
-                    'valor': float(l.valor),
+                    'valor': _to_float_money(val_lanc_dec),
                     'tipo_exibicao': tipo_exibicao,
                     'quantidade': qtd,
                 }
             )
         if config:
-            if config.inss_valor and float(config.inss_valor) > 0:
-                total_descontos += config.inss_valor
-                detalhes_descontos.append({'motivo': 'INSS / Encargos', 'valor': float(config.inss_valor), 'tipo_exibicao': 'outros', 'quantidade': 1})
-            if config.adiantamento and float(config.adiantamento) > 0:
-                total_descontos += config.adiantamento
-                detalhes_descontos.append({'motivo': 'Adiantamento', 'valor': float(config.adiantamento), 'tipo_exibicao': 'outros', 'quantidade': 1})
-            if config.cartao_trafego and float(config.cartao_trafego) > 0:
-                total_descontos += config.cartao_trafego
-                detalhes_descontos.append({'motivo': 'Cartão Tráfego', 'valor': float(config.cartao_trafego), 'tipo_exibicao': 'outros', 'quantidade': 1})
-            if config.gestor_trafego and float(config.gestor_trafego) > 0:
-                total_descontos += config.gestor_trafego
-                detalhes_descontos.append({'motivo': 'Gestor Tráfego', 'valor': float(config.gestor_trafego), 'tipo_exibicao': 'outros', 'quantidade': 1})
+            inss_dec = _to_decimal(config.inss_valor)
+            if inss_dec > _ZERO:
+                total_descontos += inss_dec
+                detalhes_descontos.append({'motivo': 'INSS / Encargos', 'valor': _to_float_money(inss_dec), 'tipo_exibicao': 'outros', 'quantidade': 1})
+            adiant_dec = _to_decimal(config.adiantamento)
+            if adiant_dec > _ZERO:
+                total_descontos += adiant_dec
+                detalhes_descontos.append({'motivo': 'Adiantamento', 'valor': _to_float_money(adiant_dec), 'tipo_exibicao': 'outros', 'quantidade': 1})
+            ct_dec = _to_decimal(config.cartao_trafego)
+            if ct_dec > _ZERO:
+                total_descontos += ct_dec
+                detalhes_descontos.append({'motivo': 'Cartão Tráfego', 'valor': _to_float_money(ct_dec), 'tipo_exibicao': 'outros', 'quantidade': 1})
+            gt_dec = _to_decimal(config.gestor_trafego)
+            if gt_dec > _ZERO:
+                total_descontos += gt_dec
+                detalhes_descontos.append({'motivo': 'Gestor Tráfego', 'valor': _to_float_money(gt_dec), 'tipo_exibicao': 'outros', 'quantidade': 1})
 
         # Desconto Churn M0 e M-1: cruza base churn (ANOMES_GROSS) com Venda por O.S.; só Vendas ainda não marcadas com desconto_churn_aplicado_em
         # M0 = churns do mês da comissão (ex.: jan/26) -> vendas instaladas no mês da comissão
@@ -1558,12 +1598,15 @@ def calcular_folha_mes(ano, mes, vendedor_id=None, use_effective_date_for_displa
             valor_recompra += Decimal(str(valor_unit)) if valor_unit is not None else Decimal('0')
             qtd_recompra += 1
         if qtd_churn_m0 > 0 or valor_churn_m0 > 0:
+            valor_churn_m0 = _quantize_money(valor_churn_m0)
             total_descontos += valor_churn_m0
             detalhes_descontos.append({'motivo': 'Desconto Churn M0', 'valor': float(valor_churn_m0), 'tipo_exibicao': 'churn_m0', 'quantidade': qtd_churn_m0})
         if qtd_churn_m1 > 0 or valor_churn_m1 > 0:
+            valor_churn_m1 = _quantize_money(valor_churn_m1)
             total_descontos += valor_churn_m1
             detalhes_descontos.append({'motivo': 'Desconto Churn M-1', 'valor': float(valor_churn_m1), 'tipo_exibicao': 'churn_m1', 'quantidade': qtd_churn_m1})
         if qtd_recompra > 0:
+            valor_recompra = _quantize_money(valor_recompra)
             total_descontos += valor_recompra
             detalhes_descontos.append({
                 'motivo': 'Estorno Recompra',
@@ -1571,7 +1614,7 @@ def calcular_folha_mes(ano, mes, vendedor_id=None, use_effective_date_for_displa
                 'tipo_exibicao': 'recompra_estorno',
                 'quantidade': qtd_recompra,
             })
-            multa_recompra = (MULTA_RECOMPRA * qtd_recompra).quantize(Decimal('0.01'))
+            multa_recompra = _quantize_money(MULTA_RECOMPRA * qtd_recompra)
             total_descontos += multa_recompra
             detalhes_descontos.append({
                 'motivo': 'Multa Recompra',
@@ -1593,11 +1636,11 @@ def calcular_folha_mes(ano, mes, vendedor_id=None, use_effective_date_for_displa
             desconta_boleto_pap = False
         qtd_vendas_boleto_mes = sum(1 for v in vendas if elegivel_desconto_boleto_folha(v))
         qtd_vendas_antecip_mes = sum(1 for v in vendas if getattr(v, 'antecipou_instalacao', False))
-        unit_bo = float(getattr(consultor, 'desconto_boleto', None) or 0)
-        unit_ant = float(getattr(consultor, 'desconto_instalacao_antecipada', None) or 0)
-        valor_boleto_cheio = (Decimal(str(unit_bo)) * qtd_vendas_boleto_mes).quantize(Decimal('0.01'))
-        valor_ant_cheio = (Decimal(str(unit_ant)) * qtd_vendas_antecip_mes).quantize(Decimal('0.01'))
-        valor_boleto_efetivo = valor_boleto_cheio if desconta_boleto_pap else Decimal('0')
+        unit_bo = _to_decimal(getattr(consultor, 'desconto_boleto', None))
+        unit_ant = _to_decimal(getattr(consultor, 'desconto_instalacao_antecipada', None))
+        valor_boleto_cheio = _quantize_money(unit_bo * qtd_vendas_boleto_mes)
+        valor_ant_cheio = _quantize_money(unit_ant * qtd_vendas_antecip_mes)
+        valor_boleto_efetivo = valor_boleto_cheio if desconta_boleto_pap else _ZERO
         if qtd_vendas_boleto_mes > 0:
             total_descontos += valor_boleto_efetivo
             detalhes_descontos.append(
@@ -1649,34 +1692,39 @@ def calcular_folha_mes(ano, mes, vendedor_id=None, use_effective_date_for_displa
                     }
                 )
 
-        total_bonus = Decimal('0')
+        total_bonus = _ZERO
         detalhes_bonus = []
         if config:
-            prem = getattr(config, 'premiação', None) or 0
-            prem_dec = Decimal(str(prem)) if prem else Decimal('0')
-            if prem_dec > 0:
+            prem_dec = _to_decimal(getattr(config, 'premiação', None))
+            if prem_dec > _ZERO:
                 detalhes_bonus.append(
                     {
                         'motivo': 'Premiação (Regras por vendedor)',
-                        'valor': float(prem_dec),
+                        'valor': _to_float_money(prem_dec),
                     }
                 )
                 total_bonus += prem_dec
-            bcc = config.bonus_cartao_credito or 0
-            bcc_dec = Decimal(str(bcc)) if bcc else Decimal('0')
-            if bcc_dec > 0:
+            bcc_dec = _to_decimal(config.bonus_cartao_credito)
+            if bcc_dec > _ZERO:
                 detalhes_bonus.append(
                     {
                         'motivo': 'Bônus cartão crédito (Regras por vendedor)',
-                        'valor': float(bcc_dec),
+                        'valor': _to_float_money(bcc_dec),
                     }
                 )
                 total_bonus += bcc_dec
         for item in detalhes_bonus_lancamentos:
-            total_bonus += Decimal(str(item['valor']))
-            detalhes_bonus.append(item)
+            val_b_dec = item.get('_valor_dec')
+            if val_b_dec is None:
+                val_b_dec = _to_decimal(item['valor'])
+            total_bonus += val_b_dec
+            detalhes_bonus.append({'motivo': item['motivo'], 'valor': _to_float_money(val_b_dec)})
 
-        liquido = comissao_total_geral + complemento_sabado_total + total_bonus - total_descontos
+        comissao_total_geral = _quantize_money(comissao_total_geral)
+        complemento_sabado_total = _quantize_money(complemento_sabado_total)
+        total_bonus = _quantize_money(total_bonus)
+        total_descontos = _quantize_money(total_descontos)
+        liquido = _quantize_money(comissao_total_geral + complemento_sabado_total + total_bonus - total_descontos)
         # Badge/origem: com valor manual ativo a grade da folha NÃO usa a tabela de faixas.
         faixa_referencia = (faixa_regra.faixa_nome if faixa_regra else None) or ''
         if usar_manual:
@@ -1765,7 +1813,7 @@ def calcular_folha_mes(ano, mes, vendedor_id=None, use_effective_date_for_displa
                 'vendedor': consultor.username,
                 'churn': churn_status,
                 'adiantada': 'SIM' if comissao_ja_adiantada_venda(v) else 'NÃO',
-                'valor_comissao': round(float(val_com), 2) if val_com is not None else None,
+                'valor_comissao': _to_float_money(val_com) if val_com is not None else None,
                 'comissao_tipo': tipo_com_label,
                 'comissao_tipo_codigo': tipo_com_cod,
             })
@@ -1803,7 +1851,7 @@ def calcular_folha_mes(ano, mes, vendedor_id=None, use_effective_date_for_displa
                 'vendedor': consultor.username,
                 'churn': 'SIM',
                 'adiantada': 'NÃO',
-                'valor_comissao': round(float(val_com), 2) if val_com is not None else None,
+                'valor_comissao': _to_float_money(val_com) if val_com is not None else None,
                 'comissao_tipo': tipo_com_label,
                 'comissao_tipo_codigo': tipo_com_cod,
             })
@@ -1841,7 +1889,7 @@ def calcular_folha_mes(ano, mes, vendedor_id=None, use_effective_date_for_displa
                 'vendedor': consultor.username,
                 'churn': 'NÃO',
                 'adiantada': 'NÃO',
-                'valor_comissao': round(float(val_com), 2) if val_com is not None else None,
+                'valor_comissao': _to_float_money(val_com) if val_com is not None else None,
                 'comissao_tipo': tipo_com_label,
                 'comissao_tipo_codigo': tipo_com_cod,
             })
@@ -1874,14 +1922,15 @@ def calcular_folha_mes(ano, mes, vendedor_id=None, use_effective_date_for_displa
 
         tot_q_adiant = sum(int(x.get('qtd_antecipada', 0) or 0) for x in por_plano_lista) + qtd_adiant_sem_chave_excel
         tot_q_pagar_antecip = int(qtd_instalada_a_pagar) + int(tot_q_adiant)
-        tot_v_adiant = sum(float(x.get('valor_total_antecipado', 0) or 0) for x in por_plano_lista) + float(
-            valor_adiant_sem_chave_excel
+        tot_v_adiant = (
+            sum((_to_decimal(x.get('valor_total_antecipado')) for x in por_plano_lista), _ZERO)
+            + valor_adiant_sem_chave_excel
         )
         info_por_plano_adiant = [
             {
                 'plano': x['plano'],
                 'qtd': int(x.get('qtd_antecipada', 0) or 0),
-                'valor_total': float(x.get('valor_total_antecipado', 0) or 0),
+                'valor_total': _to_float_money(x.get('valor_total_antecipado')),
             }
             for x in por_plano_lista
             if (x.get('qtd_antecipada', 0) or 0) > 0
@@ -1891,31 +1940,31 @@ def calcular_folha_mes(ano, mes, vendedor_id=None, use_effective_date_for_displa
                 {
                     'plano': 'Plano fora da grade (fallback)',
                     'qtd': qtd_adiant_sem_chave_excel,
-                    'valor_total': round(valor_adiant_sem_chave_excel, 2),
+                    'valor_total': _to_float_money(valor_adiant_sem_chave_excel),
                 }
             )
         info_comissao_adiantada = {
             'quantidade_total': int(tot_q_adiant),
-            'valor_total': round(tot_v_adiant, 2),
+            'valor_total': _to_float_money(tot_v_adiant),
             'por_plano': info_por_plano_adiant,
             'por_origem': {
                 k: {
                     'quantidade': int(v['quantidade']),
-                    'valor_total': round(float(v['valor_total']), 2),
+                    'valor_total': _to_float_money(v['valor_total']),
                 }
                 for k, v in info_adiantamento_origem.items()
             },
             'complemento_sabado': {
                 'quantidade': int(resumo_complemento_sab.get('quantidade_complemento') or 0),
-                'valor_complemento': round(float(resumo_complemento_sab.get('total_complemento') or 0), 2),
-                'valor_pago': round(float(resumo_complemento_sab.get('total_pago') or 0), 2),
-                'valor_alvo': round(float(resumo_complemento_sab.get('total_alvo') or 0), 2),
+                'valor_complemento': _to_float_money(resumo_complemento_sab.get('total_complemento')),
+                'valor_pago': _to_float_money(resumo_complemento_sab.get('total_pago')),
+                'valor_alvo': _to_float_money(resumo_complemento_sab.get('total_alvo')),
                 'faixa_nome': resumo_complemento_sab.get('faixa_nome'),
                 'detalhes_vendas': resumo_complemento_sab.get('detalhes') or [],
             },
         }
         detalhes_complemento_sabado = list(resumo_complemento_sab.get('detalhes') or [])
-        if float(complemento_sabado_total) != 0 and not detalhes_complemento_sabado:
+        if complemento_sabado_total != _ZERO and not detalhes_complemento_sabado:
             qtd_comp = int(resumo_complemento_sab.get('quantidade_complemento') or 0)
             detalhes_complemento_sabado.append(
                 {
@@ -1983,19 +2032,6 @@ def get_vendas_ids_desconto_churn_mes(ano, mes):
     Usado ao fechar o mês para marcar desconto_churn_aplicado_em e não descontar duas vezes.
     """
     from .models import Venda, ImportacaoChurn
-
-    def _norm_os_variantes(val):
-        if val is None or (isinstance(val, str) and not val.strip()):
-            return set()
-        s = str(val).strip()
-        for prefix in ('OS-', 'OS', 'os-', 'os'):
-            if s.upper().startswith(prefix) and len(s) > len(prefix):
-                s = s[len(prefix):].strip()
-                break
-        if not s:
-            return set()
-        n = s.zfill(8) if len(s) <= 8 else s
-        return {n, n.lstrip('0') or '0'}
 
     ano_mes = ano * 100 + mes
     mes_ant = (ano * 100 + mes - 1) if mes > 1 else ((ano - 1) * 100 + 12)
@@ -2183,7 +2219,7 @@ def estimar_comissao_instaladas(consultor, vendas, contexto: dict | None = None)
     usar_manual = bool(config and getattr(config, 'usar_valor_manual', False))
     matriz_cache = contexto.get('matriz_cache')
 
-    total = 0.0
+    total = _ZERO
     for venda in vendas_list:
         tipo_cliente = tipo_cliente_comissao(venda)
         plano = getattr(venda, 'plano', None)
@@ -2198,5 +2234,5 @@ def estimar_comissao_instaladas(consultor, vendas, contexto: dict | None = None)
             matriz_cache=matriz_cache,
             venda=venda,
         )
-        total += float(valor or 0)
-    return round(total, 2)
+        total += _to_decimal(valor)
+    return _to_float_money(total)

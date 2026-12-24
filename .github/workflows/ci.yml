@@ -61,5 +61,6 @@ jobs:
             crm_app.tests.test_whatsapp_webhook_token \
             crm_app.tests.test_fpd_chave_importacao \
             crm_app.tests.test_performance_helpers \
+            crm_app.tests.test_comissao_folha_golden \
             --settings=gestao_equipes.settings_test \
             --verbosity=2
