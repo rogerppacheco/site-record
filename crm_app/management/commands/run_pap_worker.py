@@ -7,9 +7,11 @@ Railway: serviço site-record-pap com PAP_WORKER_MODE=true
 from __future__ import annotations
 
 import logging
+import os
 import signal
 import threading
 import time
+from datetime import timedelta
 from typing import Optional
 
 from django.conf import settings
@@ -37,6 +39,7 @@ logger = logging.getLogger(__name__)
 
 # Após N timeouts seguidos, Playwright pode estar zumbi — aí sim reinicia o processo.
 _TIMEOUTS_SEGUIDOS_PARA_RESTART = 3
+_PREFIXO_ERRO_TIMEOUT = "Job abandonado: timeout de "
 
 
 def _timeout_job_segundos(tipo: str) -> int:
@@ -55,6 +58,43 @@ def _timeout_job_segundos(tipo: str) -> int:
 
 class Command(BaseCommand):
     help = "Processa fila de jobs PAP (Playwright) em processo dedicado."
+
+    def _forcar_saida_zumbi(self, code: int = 1) -> None:
+        """Encerra processo imediatamente quando a main thread fica presa em Chromium zumbi."""
+        os._exit(code)
+
+    def _liberar_credencial_orfa_apos_restart(self) -> int:
+        """No startup após hard-exit por watchdog, libera apenas lock órfão do timeout anterior."""
+        try:
+            from usuarios.models import CredencialRoboPAP
+
+            janela = timezone.now() - timedelta(minutes=15)
+            ultimo_timeout = (
+                PapJobFila.objects.filter(
+                    status=PapJobFila.STATUS_ERRO,
+                    concluido_em__gte=janela,
+                    erro__startswith=_PREFIXO_ERRO_TIMEOUT,
+                )
+                .order_by("-concluido_em")
+                .first()
+            )
+            if not ultimo_timeout or not ultimo_timeout.concluido_em:
+                return 0
+            liberados = CredencialRoboPAP.objects.filter(
+                funcao="WHATSAPP_BOT",
+                em_uso=True,
+                ultimo_uso__lte=ultimo_timeout.concluido_em,
+            ).update(em_uso=False)
+            if liberados:
+                logger.info(
+                    "[PAP_WORKER] Startup liberou CredencialRoboPAP órfã após timeout do job %s (count=%s).",
+                    ultimo_timeout.id,
+                    liberados,
+                )
+            return liberados
+        except Exception:
+            logger.exception("[PAP_WORKER] Falha ao checar credencial órfã no startup")
+            return 0
 
     def handle(self, *args, **options):
         intervalo = float(getattr(settings, "PAP_WORKER_POLL_SECONDS", 2.0))
@@ -76,6 +116,7 @@ class Command(BaseCommand):
             recuperar_jobs_pap_travados,
             label="recuperar_jobs_pap_travados_startup",
         )
+        self._liberar_credencial_orfa_apos_restart()
         self.stdout.write(self.style.SUCCESS(
             f"[PAP_WORKER] Iniciado (poll={intervalo}s, warm_context={warm_ativo}). "
             f"PAP_WORKER_MODE={getattr(settings, 'PAP_WORKER_MODE', False)} "
@@ -173,43 +214,14 @@ class Command(BaseCommand):
 
         self.stdout.write(self.style.SUCCESS("[PAP_WORKER] Encerrado."))
 
-    def _tratar_timeout_job(self, job: PapJobFila, timeout_seg: int) -> None:
-        """Marca job como erro, notifica o usuário e libera locks em CredencialRoboPAP."""
-        try:
-            def _marcar_timeout() -> None:
-                force_close_db_connections()
-                PapJobFila.objects.filter(
-                    pk=job.id,
-                    status=PapJobFila.STATUS_PROCESSANDO,
-                ).update(
-                    status=PapJobFila.STATUS_ERRO,
-                    concluido_em=timezone.now(),
-                    erro=(
-                        f"Job abandonado: timeout de {timeout_seg}s no worker PAP "
-                        f"(tipo={job.tipo})."
-                    )[:4000],
-                )
-
-            retry_on_db_connection_error(
-                _marcar_timeout,
-                label=f"pap_job_{job.id}_timeout",
-            )
-        except Exception:
-            logger.exception("[PAP_WORKER] Falha ao marcar timeout do job %s", job.id)
-
-        # Avisa o usuário e libera BO do telefone deste job (não esperar 30 min do pool).
-        try:
-            _notificar_falha_definitiva(job)
-        except Exception:
-            logger.exception(
-                "[PAP_WORKER] Falha ao notificar timeout do job %s",
-                job.id,
-            )
+    def _liberar_locks_timeout_job(self, job: PapJobFila) -> None:
+        """Libera locks (legado + CredencialRoboPAP WHATSAPP_BOT) após encerrar o browser do job."""
         try:
             from crm_app.models import PapBoEmUso
             from crm_app.pool_bo_pap import limpar_sessoes_expiradas
             from usuarios.models import CredencialRoboPAP
 
+            force_close_db_connections()
             telefone = str(
                 (job.payload or {}).get("telefone") or job.telefone or ""
             ).strip()
@@ -240,6 +252,48 @@ class Command(BaseCommand):
                 job.id,
             )
 
+    def _tratar_timeout_job(
+        self,
+        job: PapJobFila,
+        timeout_seg: int,
+        *,
+        liberar_credencial: bool = True,
+    ) -> None:
+        """Marca job como erro, notifica o usuário e (se seguro) libera locks em CredencialRoboPAP."""
+        try:
+            def _marcar_timeout() -> None:
+                force_close_db_connections()
+                PapJobFila.objects.filter(
+                    pk=job.id,
+                    status=PapJobFila.STATUS_PROCESSANDO,
+                ).update(
+                    status=PapJobFila.STATUS_ERRO,
+                    concluido_em=timezone.now(),
+                    erro=(
+                        f"{_PREFIXO_ERRO_TIMEOUT}{timeout_seg}s no worker PAP "
+                        f"(tipo={job.tipo})."
+                    )[:4000],
+                )
+
+            retry_on_db_connection_error(
+                _marcar_timeout,
+                label=f"pap_job_{job.id}_timeout",
+            )
+        except Exception:
+            logger.exception("[PAP_WORKER] Falha ao marcar timeout do job %s", job.id)
+
+        # Avisa o usuário imediatamente.
+        try:
+            _notificar_falha_definitiva(job)
+        except Exception:
+            logger.exception(
+                "[PAP_WORKER] Falha ao notificar timeout do job %s",
+                job.id,
+            )
+
+        if liberar_credencial:
+            self._liberar_locks_timeout_job(job)
+
     def _processar_com_timeout(
         self,
         job: PapJobFila,
@@ -251,23 +305,56 @@ class Command(BaseCommand):
         Executa o job.
         - Com `warm_holder` ativo (PAP_WORKER_WARM_CONTEXT_ENABLED=True): executa na
           mesma OS thread do loop principal (afinidade Playwright Sync API) com
-          watchdog `threading.Timer`.
+          watchdog `threading.Timer` que NÃO libera `CredencialRoboPAP.em_uso` enquanto
+          o job/Chromium antigo ainda estiver vivo; a liberação só ocorre na main thread
+          APÓS `warm_holder.reciclar(...)`, ou após hard-exit + restart limpo do container.
         - Sem `warm_holder` (cold-start): executa em thread dedicada com `join(timeout)`.
         Retorna True se o job estourou o timeout.
         """
         if warm_holder is not None and warm_context_enabled():
             estourou = threading.Event()
+            main_concluiu = threading.Event()
+            hard_exit_lock = threading.Lock()
+            hard_exit_ref: list[Optional[threading.Timer]] = [None]
+            grace_seg = float(
+                getattr(settings, "PAP_WORKER_WATCHDOG_HARD_EXIT_SECONDS", 30.0)
+            )
+            min_timer = float(
+                getattr(settings, "PAP_WORKER_MIN_WATCHDOG_SECONDS", 30.0)
+            )
+
+            def _executar_hard_exit() -> None:
+                if main_concluiu.is_set():
+                    return
+                logger.critical(
+                    "[PAP_WORKER] Main thread do job %s ainda bloqueada %.1fs após watchdog — "
+                    "forçando saída do processo para encerrar Chromium zumbi.",
+                    job.id,
+                    grace_seg,
+                )
+                self._forcar_saida_zumbi(1)
 
             def _watchdog() -> None:
+                if main_concluiu.is_set():
+                    return
                 estourou.set()
                 logger.error(
-                    "[PAP_WORKER] Watchdog disparado para job %s após %ss (modo warm).",
+                    "[PAP_WORKER] Watchdog disparado para job %s após %ss (modo warm) — "
+                    "aguardando encerramento do Chromium antes de liberar credencial.",
                     job.id,
                     timeout_seg,
                 )
-                self._tratar_timeout_job(job, timeout_seg)
+                # NÃO libera CredencialRoboPAP.em_uso enquanto o Chromium antigo estiver vivo!
+                self._tratar_timeout_job(job, timeout_seg, liberar_credencial=False)
+                if grace_seg > 0 and not main_concluiu.is_set():
+                    with hard_exit_lock:
+                        if not main_concluiu.is_set():
+                            t_exit = threading.Timer(grace_seg, _executar_hard_exit)
+                            t_exit.daemon = True
+                            hard_exit_ref[0] = t_exit
+                            t_exit.start()
 
-            timer = threading.Timer(max(30, timeout_seg), _watchdog)
+            timer = threading.Timer(max(min_timer, float(timeout_seg)), _watchdog)
             timer.daemon = True
             timer.start()
             try:
@@ -275,13 +362,19 @@ class Command(BaseCommand):
             except Exception as exc:
                 logger.exception("[PAP_WORKER] Exceção no job %s (modo warm): %s", job.id, exc)
             finally:
+                main_concluiu.set()
                 timer.cancel()
+                with hard_exit_lock:
+                    if hard_exit_ref[0] is not None:
+                        hard_exit_ref[0].cancel()
 
             if estourou.is_set():
+                # 1º fecha/recicla o Chromium na main thread; só depois libera em_uso=False.
                 try:
                     warm_holder.reciclar(motivo="timeout_watchdog", salvar_antes=False)
                 except Exception:
-                    pass
+                    logger.exception("[PAP_WORKER] Falha ao reciclar holder após timeout do job %s", job.id)
+                self._liberar_locks_timeout_job(job)
                 return True
             return False
 
@@ -304,5 +397,5 @@ class Command(BaseCommand):
         if resultado["done"]:
             return False
 
-        self._tratar_timeout_job(job, timeout_seg)
+        self._tratar_timeout_job(job, timeout_seg, liberar_credencial=True)
         return True

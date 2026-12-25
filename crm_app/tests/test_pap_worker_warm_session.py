@@ -4,7 +4,7 @@ from __future__ import annotations
 import threading
 from unittest.mock import MagicMock, patch
 
-from django.test import SimpleTestCase, TestCase, override_settings
+from django.test import SimpleTestCase, TestCase, TransactionTestCase, override_settings
 
 from crm_app.pap_session_renewal import (
     _CACHE_RENEWED_PREFIX,
@@ -410,3 +410,176 @@ class PapWarmRenewalAndWorkerTests(TestCase):
         self.assertFalse(travou)
         self.assertEqual(len(job_tids), 1)
         self.assertNotEqual(job_tids[0], main_tid)
+
+
+class PapWarmWatchdogTests(TransactionTestCase):
+    """Testes multi-thread do watchdog warm (usam TransactionTestCase para visibilidade entre threads)."""
+
+    def setUp(self):
+        self.robo = CredencialRoboPAP.objects.create(
+            matricula="TT881234",
+            senha="S3nh4#Fake",
+            funcao="WHATSAPP_BOT",
+            ativo=True,
+            em_uso=False,
+        )
+
+    def tearDown(self):
+        ativar_holder_thread_atual(None)
+
+    @override_settings(
+        PAP_WORKER_WARM_CONTEXT_ENABLED=True,
+        PAP_WORKER_MIN_WATCHDOG_SECONDS=0.05,
+        PAP_WORKER_WATCHDOG_HARD_EXIT_SECONDS=10.0,
+    )
+    def test_watchdog_warm_nao_libera_credencial_enquanto_job_ativo_e_so_libera_apos_reciclar(self):
+        from crm_app.management.commands.run_pap_worker import Command
+        from crm_app.pap_job_fila import PapJobFila
+
+        self.robo.em_uso = True
+        self.robo.save(update_fields=["em_uso"])
+
+        job = PapJobFila.objects.create(
+            tipo="status_online",
+            telefone="5521999990003",
+            payload={"telefone": "5521999990003"},
+            status=PapJobFila.STATUS_PROCESSANDO,
+        )
+
+        watchdog_disparou = threading.Event()
+        eventos: list[str] = []
+        em_uso_durante_job: list[bool] = []
+
+        holder = PapWarmSessionHolder(automation_factory=_criar_automacao_fake)
+        reciclar_orig = holder.reciclar
+
+        def _reciclar_espiao(**kwargs):
+            eventos.append("holder_reciclou")
+            return reciclar_orig(**kwargs)
+
+        holder.reciclar = _reciclar_espiao  # type: ignore[method-assign]
+
+        cmd = Command()
+        tratar_orig = cmd._tratar_timeout_job
+        liberar_orig = cmd._liberar_locks_timeout_job
+
+        def _tratar_espiao(j, t_seg, *, liberar_credencial=True):
+            tratar_orig(j, t_seg, liberar_credencial=liberar_credencial)
+            eventos.append(f"watchdog_tratou(liberar={liberar_credencial})")
+            watchdog_disparou.set()
+
+        def _liberar_espiao(j):
+            eventos.append("credencial_liberada")
+            liberar_orig(j)
+
+        def _job_lento(_j):
+            self.assertTrue(watchdog_disparou.wait(timeout=3.0), "watchdog deveria ter disparado")
+            # Enquanto o job/Chromium ainda está vivo na main thread, em_uso DEVE permanecer True!
+            self.robo.refresh_from_db()
+            em_uso_durante_job.append(self.robo.em_uso)
+
+        with (
+            patch.object(cmd, "_tratar_timeout_job", side_effect=_tratar_espiao),
+            patch.object(cmd, "_liberar_locks_timeout_job", side_effect=_liberar_espiao),
+            patch("crm_app.management.commands.run_pap_worker._notificar_falha_definitiva"),
+            patch("crm_app.management.commands.run_pap_worker.processar_job", side_effect=_job_lento),
+        ):
+            travou = cmd._processar_com_timeout(job, 0.05, warm_holder=holder)
+
+        self.assertTrue(travou)
+        # 1) Durante o job vivo, a credencial NÃO foi liberada (zero corrida com VENDER)
+        self.assertEqual(em_uso_durante_job, [True])
+        # 2) Ordem estrita: watchdog (liberar=False) -> holder.reciclar() -> liberar locks
+        self.assertEqual(
+            eventos,
+            ["watchdog_tratou(liberar=False)", "holder_reciclou", "credencial_liberada"],
+        )
+        # 3) Após reciclagem na main thread, credencial foi liberada e job marcado como erro
+        self.robo.refresh_from_db()
+        self.assertFalse(self.robo.em_uso)
+        job.refresh_from_db()
+        self.assertEqual(job.status, PapJobFila.STATUS_ERRO)
+
+    @override_settings(
+        PAP_WORKER_WARM_CONTEXT_ENABLED=True,
+        PAP_WORKER_MIN_WATCHDOG_SECONDS=0.05,
+        PAP_WORKER_WATCHDOG_HARD_EXIT_SECONDS=0.05,
+    )
+    def test_watchdog_warm_hard_exit_em_zumbi_e_startup_libera_apenas_lock_orfao(self):
+        from datetime import timedelta
+
+        from django.utils import timezone
+
+        from crm_app.management.commands.run_pap_worker import Command
+        from crm_app.pap_job_fila import PapJobFila
+
+        agora = timezone.now()
+        self.robo.em_uso = True
+        self.robo.ultimo_uso = agora - timedelta(seconds=10)
+        self.robo.save(update_fields=["em_uso", "ultimo_uso"])
+
+        esteira = CredencialRoboPAP.objects.create(
+            matricula="TT833888",
+            senha="S3nh4#Fake",
+            funcao="CONSULTA_ESTEIRA",
+            ativo=True,
+            em_uso=True,
+            ultimo_uso=agora - timedelta(seconds=10),
+        )
+        outro_bot_recente = CredencialRoboPAP.objects.create(
+            matricula="TT889999",
+            senha="S3nh4#Fake",
+            funcao="WHATSAPP_BOT",
+            ativo=True,
+            em_uso=True,
+            ultimo_uso=agora + timedelta(minutes=5),
+        )
+
+        job = PapJobFila.objects.create(
+            tipo="status_online",
+            telefone="5521999990004",
+            payload={"telefone": "5521999990004"},
+            status=PapJobFila.STATUS_PROCESSANDO,
+        )
+
+        hard_exit_chamado = threading.Event()
+        em_uso_no_hard_exit: list[bool] = []
+        cmd = Command()
+        holder = PapWarmSessionHolder(automation_factory=_criar_automacao_fake)
+
+        def _fake_exit(code: int = 1):
+            self.robo.refresh_from_db()
+            em_uso_no_hard_exit.append(self.robo.em_uso)
+            hard_exit_chamado.set()
+
+        def _job_zumbi(_j):
+            self.assertTrue(hard_exit_chamado.wait(timeout=3.0), "hard-exit deveria disparar")
+
+        with (
+            patch.object(cmd, "_forcar_saida_zumbi", side_effect=_fake_exit),
+            patch("crm_app.management.commands.run_pap_worker._notificar_falha_definitiva"),
+            patch("crm_app.management.commands.run_pap_worker.processar_job", side_effect=_job_zumbi),
+        ):
+            cmd._processar_com_timeout(job, 0.05, warm_holder=holder)
+
+        # No momento do hard-exit (processo ainda vivo), em_uso permanecia True
+        self.assertEqual(em_uso_no_hard_exit, [True])
+
+        # Simula startup do novo container após os._exit(1) ter matado o processo anterior:
+        # self.robo ficou órfão (ultimo_uso <= job.concluido_em) e outro_bot_recente iniciou depois
+        self.robo.em_uso = True
+        self.robo.ultimo_uso = agora - timedelta(seconds=10)
+        self.robo.save(update_fields=["em_uso", "ultimo_uso"])
+        outro_bot_recente.em_uso = True
+        outro_bot_recente.ultimo_uso = timezone.now() + timedelta(minutes=5)
+        outro_bot_recente.save(update_fields=["em_uso", "ultimo_uso"])
+
+        liberados = cmd._liberar_credencial_orfa_apos_restart()
+        self.assertEqual(liberados, 1)
+        self.robo.refresh_from_db()
+        esteira.refresh_from_db()
+        outro_bot_recente.refresh_from_db()
+        self.assertFalse(self.robo.em_uso)
+        self.assertTrue(esteira.em_uso)
+        self.assertTrue(outro_bot_recente.em_uso)
+
