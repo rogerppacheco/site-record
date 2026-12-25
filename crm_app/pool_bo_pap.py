@@ -121,31 +121,36 @@ def atualizar_historico_consulta_pap_resultado(
     Atualiza o resultado final da consulta no histórico de automações PAP.
     Busca o registro mais recente em estado pendente para a combinação telefone/BO/tipo.
     """
-    from crm_app.models import HistoricoConsultaAutomacaoPAP
+    from crm_app.pap_worker_warm_session import executar_orm_em_thread_limpa
 
-    try:
-        status = (
-            HistoricoConsultaAutomacaoPAP.STATUS_SUCESSO
-            if sucesso
-            else HistoricoConsultaAutomacaoPAP.STATUS_ERRO
-        )
-        qs = (
-            HistoricoConsultaAutomacaoPAP.objects.filter(
-                telefone_solicitante=vendedor_telefone or "",
-                matricula_pap_utilizada=getattr(bo_usuario, "matricula", ""),
-                tipo_automacao=tipo_automacao or "",
-                status_execucao=HistoricoConsultaAutomacaoPAP.STATUS_PENDENTE,
+    def _exec() -> None:
+        from crm_app.models import HistoricoConsultaAutomacaoPAP
+
+        try:
+            status = (
+                HistoricoConsultaAutomacaoPAP.STATUS_SUCESSO
+                if sucesso
+                else HistoricoConsultaAutomacaoPAP.STATUS_ERRO
             )
-            .order_by("-criado_em")
-        )
-        item = qs.first()
-        if not item:
-            return
-        item.status_execucao = status
-        item.mensagem_resultado = (mensagem_resultado or "")[:1000]
-        item.save(update_fields=["status_execucao", "mensagem_resultado", "atualizado_em"])
-    except Exception as exc:
-        logger.warning("[POOL BO] Falha ao atualizar histórico de consulta PAP: %s", exc)
+            qs = (
+                HistoricoConsultaAutomacaoPAP.objects.filter(
+                    telefone_solicitante=vendedor_telefone or "",
+                    matricula_pap_utilizada=getattr(bo_usuario, "matricula", ""),
+                    tipo_automacao=tipo_automacao or "",
+                    status_execucao=HistoricoConsultaAutomacaoPAP.STATUS_PENDENTE,
+                )
+                .order_by("-criado_em")
+            )
+            item = qs.first()
+            if not item:
+                return
+            item.status_execucao = status
+            item.mensagem_resultado = (mensagem_resultado or "")[:1000]
+            item.save(update_fields=["status_execucao", "mensagem_resultado", "atualizado_em"])
+        except Exception as exc:
+            logger.warning("[POOL BO] Falha ao atualizar histórico de consulta PAP: %s", exc)
+
+    executar_orm_em_thread_limpa(_exec)
 
 
 def limpar_sessoes_expiradas():
@@ -154,7 +159,9 @@ def limpar_sessoes_expiradas():
     Chamada automaticamente em obter_login_bo(); pode ser usada em cron ou manualmente.
     Retorna o número de registros removidos.
     """
-    return _limpar_locks_expirados()
+    from crm_app.pap_worker_warm_session import executar_orm_em_thread_limpa
+
+    return executar_orm_em_thread_limpa(_limpar_locks_expirados)
 
 
 # Tipos de automação PAP (usados em obter_login_bo e PapBoEmUso)
@@ -225,56 +232,61 @@ def obter_login_bo(
     Obtém um login BackOffice (Robô) disponível para uso na automação PAP.
     Usa afinidade determinística pelo login mais recentemente autenticado/renovado.
     """
-    from usuarios.models import CredencialRoboPAP
+    from crm_app.pap_worker_warm_session import executar_orm_em_thread_limpa
 
-    _limpar_locks_expirados()
+    def _exec():
+        from usuarios.models import CredencialRoboPAP
 
-    # Buscar robôs com função WHATSAPP_BOT e ativos
-    bo_queryset = CredencialRoboPAP.objects.filter(
-        funcao='WHATSAPP_BOT',
-        ativo=True,
-    ).exclude(matricula='').exclude(senha='').distinct()
+        _limpar_locks_expirados()
 
-    existem_bos_elegiveis = bo_queryset.exists()
+        # Buscar robôs com função WHATSAPP_BOT e ativos
+        bo_queryset = CredencialRoboPAP.objects.filter(
+            funcao='WHATSAPP_BOT',
+            ativo=True,
+        ).exclude(matricula='').exclude(senha='').distinct()
 
-    # Excluir os que já estão em uso
-    bo_queryset = bo_queryset.filter(em_uso=False)
+        existem_bos_elegiveis = bo_queryset.exists()
 
-    bo_list = list(bo_queryset)
-    if not bo_list:
-        if tipo_automacao and not existem_bos_elegiveis:
-            return (None, _msg_nenhum_bo_para_automacao(tipo_automacao))
+        # Excluir os que já estão em uso
+        bo_queryset = bo_queryset.filter(em_uso=False)
+
+        bo_list = list(bo_queryset)
+        if not bo_list:
+            if tipo_automacao and not existem_bos_elegiveis:
+                return (None, _msg_nenhum_bo_para_automacao(tipo_automacao))
+            return (None, MSG_TODOS_ACESSOS_EM_USO)
+
+        if contador_uso_por_bo:
+            bo_list.sort(key=lambda b: (contador_uso_por_bo.get(b.id, 0), _chave_afinidade_bo(b)))
+        else:
+            bo_list.sort(key=_chave_afinidade_bo)
+
+        for bo_usuario in bo_list:
+            try:
+                with transaction.atomic():
+                    robo = CredencialRoboPAP.objects.select_for_update().get(id=bo_usuario.id)
+                    if robo.em_uso:
+                        continue
+                    robo.em_uso = True
+                    robo.ultimo_uso = timezone.now()
+                    robo.save()
+                logger.info(
+                    f"[POOL BO] Robo PAP {bo_usuario.matricula} "
+                    f"alocado para {vendedor_telefone} (automação={tipo_automacao or 'qualquer'})"
+                )
+                _registrar_historico_consulta_pap(
+                    vendedor_telefone=vendedor_telefone,
+                    bo_usuario=bo_usuario,
+                    tipo_automacao=tipo_automacao,
+                )
+                return bo_usuario, None
+            except Exception as e:
+                logger.debug(f"[POOL BO] Robo {bo_usuario.id} indisponível: {e}")
+                continue
+
         return (None, MSG_TODOS_ACESSOS_EM_USO)
 
-    if contador_uso_por_bo:
-        bo_list.sort(key=lambda b: (contador_uso_por_bo.get(b.id, 0), _chave_afinidade_bo(b)))
-    else:
-        bo_list.sort(key=_chave_afinidade_bo)
-
-    for bo_usuario in bo_list:
-        try:
-            with transaction.atomic():
-                robo = CredencialRoboPAP.objects.select_for_update().get(id=bo_usuario.id)
-                if robo.em_uso:
-                    continue
-                robo.em_uso = True
-                robo.ultimo_uso = timezone.now()
-                robo.save()
-            logger.info(
-                f"[POOL BO] Robo PAP {bo_usuario.matricula} "
-                f"alocado para {vendedor_telefone} (automação={tipo_automacao or 'qualquer'})"
-            )
-            _registrar_historico_consulta_pap(
-                vendedor_telefone=vendedor_telefone,
-                bo_usuario=bo_usuario,
-                tipo_automacao=tipo_automacao,
-            )
-            return bo_usuario, None
-        except Exception as e:
-            logger.debug(f"[POOL BO] Robo {bo_usuario.id} indisponível: {e}")
-            continue
-
-    return (None, MSG_TODOS_ACESSOS_EM_USO)
+    return executar_orm_em_thread_limpa(_exec)
 
 
 def aguardar_login_bo(
@@ -370,25 +382,30 @@ def obter_mensagem_fila_ocupado(telefone: str, tipo_acao: str = "vender") -> str
     Adiciona o usuário à fila e retorna a mensagem a enviar (ocupado / recolocado).
     Usado pelo webhook quando obter_login_bo retorna MSG_TODOS_ACESSOS_EM_USO.
     """
-    from django.core.cache import cache
+    from crm_app.pap_worker_warm_session import executar_orm_em_thread_limpa
 
-    adicionar_a_fila_pap(telefone, tipo_acao=tipo_acao)
-    comando = {"vender": "VENDER", "pedido": "PEDIDO", "status": "STATUS", "credito": "CRÉDITO", "link": "LINK"}.get(
-        tipo_acao, "VENDER"
-    )
-    chave = f"pap_fila_notificado:{telefone}"
-    if cache.get(chave):
-        cache.delete(chave)
+    def _exec() -> str:
+        from django.core.cache import cache
+
+        adicionar_a_fila_pap(telefone, tipo_acao=tipo_acao)
+        comando = {"vender": "VENDER", "pedido": "PEDIDO", "status": "STATUS", "credito": "CRÉDITO", "link": "LINK"}.get(
+            tipo_acao, "VENDER"
+        )
+        chave = f"pap_fila_notificado:{telefone}"
+        if cache.get(chave):
+            cache.delete(chave)
+            return (
+                "⚠️ *Login já ocupado novamente.*\n\n"
+                "Você foi recolocado na fila. Avisaremos na próxima liberação.\n\n"
+                f"Digite *{comando}* quando receber o aviso."
+            )
         return (
-            "⚠️ *Login já ocupado novamente.*\n\n"
-            "Você foi recolocado na fila. Avisaremos na próxima liberação.\n\n"
+            "📋 *Você está na fila.*\n\n"
+            "Quando um login for liberado, avisaremos aqui.\n\n"
             f"Digite *{comando}* quando receber o aviso."
         )
-    return (
-        "📋 *Você está na fila.*\n\n"
-        "Quando um login for liberado, avisaremos aqui.\n\n"
-        f"Digite *{comando}* quando receber o aviso."
-    )
+
+    return executar_orm_em_thread_limpa(_exec)
 
 
 def liberar_todos_bos() -> Tuple[int, str]:
@@ -418,16 +435,21 @@ def liberar_bo(
     Libera o robô PAP após conclusão da venda (sucesso, erro ou cancelamento).
     Se houver fila de espera, notifica o primeiro da fila por WhatsApp.
     """
-    from usuarios.models import CredencialRoboPAP
+    from crm_app.pap_worker_warm_session import executar_orm_em_thread_limpa
 
-    try:
-        deletados = CredencialRoboPAP.objects.filter(id=bo_usuario_id, em_uso=True).update(em_uso=False)
-        if deletados > 0:
-            logger.info(
-                f"[POOL BO] Liberado Robo id={bo_usuario_id} usado por {vendedor_telefone}"
-            )
-            _notificar_proximo_da_fila()
-        return deletados > 0
-    except Exception as e:
-        logger.exception(f"[POOL BO] Erro ao liberar Robo: {e}")
-        return False
+    def _exec() -> bool:
+        from usuarios.models import CredencialRoboPAP
+
+        try:
+            deletados = CredencialRoboPAP.objects.filter(id=bo_usuario_id, em_uso=True).update(em_uso=False)
+            if deletados > 0:
+                logger.info(
+                    f"[POOL BO] Liberado Robo id={bo_usuario_id} usado por {vendedor_telefone}"
+                )
+                _notificar_proximo_da_fila()
+            return deletados > 0
+        except Exception as e:
+            logger.exception(f"[POOL BO] Erro ao liberar Robo: {e}")
+            return False
+
+    return executar_orm_em_thread_limpa(_exec)

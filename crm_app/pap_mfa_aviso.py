@@ -64,7 +64,8 @@ def enviar_aviso_mfa_whatsapp(telefone: str, matricula: str, numero: str = "") -
     destinos = _destinos_whatsapp_mfa(telefone)
     if not destinos:
         return False
-    try:
+
+    def _enviar() -> bool:
         from crm_app.whatsapp_service import WhatsAppService
 
         servico = WhatsAppService()
@@ -91,6 +92,11 @@ def enviar_aviso_mfa_whatsapp(telefone: str, matricula: str, numero: str = "") -
                     destino,
                 )
         return algum_ok
+
+    try:
+        from crm_app.pap_worker_warm_session import executar_orm_em_thread_limpa
+
+        return executar_orm_em_thread_limpa(_enviar)
     except Exception:
         logger.warning(
             "[PAP] Não foi possível enviar o aviso de MFA no WhatsApp.",

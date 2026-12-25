@@ -1,9 +1,11 @@
-"""Testes unitários do BrowserContext quente no site-record-pap (sem Chromium real)."""
+"""Testes unitários do BrowserContext quente em thread dedicada (sem Chromium real)."""
 from __future__ import annotations
 
+import asyncio
 import threading
 from unittest.mock import MagicMock, patch
 
+from django.core.exceptions import SynchronousOnlyOperation
 from django.test import SimpleTestCase, TestCase, TransactionTestCase, override_settings
 
 from crm_app.pap_session_renewal import (
@@ -15,6 +17,7 @@ from crm_app.pap_worker_warm_session import (
     PapWarmSessionHolder,
     adquirir_automacao_pap,
     ativar_holder_thread_atual,
+    executar_orm_em_thread_limpa,
     liberar_automacao_pap,
     obter_holder_thread_atual,
 )
@@ -68,13 +71,19 @@ class PapWarmSessionHolderTests(SimpleTestCase):
     )
     def test_reusa_mesmo_browser_context_entre_dois_jobs_e_fecha_abas_extras(self):
         criadas = []
+        tids_playwright = set()
 
         def _factory(**kwargs):
+            tids_playwright.add(threading.get_ident())
             inst = _criar_automacao_fake(**kwargs)
             criadas.append(inst)
             return inst
 
         holder = PapWarmSessionHolder(automation_factory=_factory)
+        self.addCleanup(holder.encerrar)
+        main_tid = threading.get_ident()
+        self.assertNotEqual(holder.worker_thread_id, main_tid)
+
         with (
             patch(
                 "crm_app.pap_session_store.obter_metadados_sessao_cache",
@@ -85,7 +94,7 @@ class PapWarmSessionHolderTests(SimpleTestCase):
                 return_value=("/tmp/pap_session_TT900001.json", "cache", 1000.0),
             ),
         ):
-            # Job 1: abre browser quente
+            # Job 1: abre browser quente na thread dedicada
             a1, ok1, _msg1 = holder.obter_ou_iniciar(
                 matricula_pap="TT900001",
                 senha_pap="S3nh4#Fake",
@@ -94,6 +103,7 @@ class PapWarmSessionHolderTests(SimpleTestCase):
             self.assertTrue(ok1)
             self.assertEqual(len(criadas), 1)
             self.assertEqual(a1.iniciar_sessao.call_count, 1)
+            self.assertEqual(tids_playwright, {holder.worker_thread_id})
 
             # Simula popup/aba extra aberta durante o job 1
             aba_extra = MagicMock()
@@ -136,6 +146,7 @@ class PapWarmSessionHolderTests(SimpleTestCase):
             return inst
 
         holder = PapWarmSessionHolder(automation_factory=_factory)
+        self.addCleanup(holder.encerrar)
         meta_redis = {"updated_at": 1000.0, "has_pap_auth": True}
 
         with (
@@ -183,6 +194,7 @@ class PapWarmSessionHolderTests(SimpleTestCase):
             return inst
 
         holder = PapWarmSessionHolder(automation_factory=_factory, clock=lambda: agora[0])
+        self.addCleanup(holder.encerrar)
         with (
             patch(
                 "crm_app.pap_session_store.obter_metadados_sessao_cache",
@@ -233,7 +245,11 @@ class PapWarmSessionHolderTests(SimpleTestCase):
         PAP_WORKER_MAX_BROWSER_AGE_MIN=360,
     )
     def test_shutdown_faz_flush_de_storage_state_e_fecha_limpo(self):
+        tids_fechamento = []
         inst = _criar_automacao_fake()
+        inst._fechar_sessao.side_effect = lambda **_kw: tids_fechamento.append(
+            threading.get_ident()
+        )
         holder = PapWarmSessionHolder(automation_factory=lambda **kw: inst)
         with (
             patch(
@@ -250,11 +266,13 @@ class PapWarmSessionHolderTests(SimpleTestCase):
             holder.encerrar()
             inst._persistir_storage_state.assert_called_once()
             inst._fechar_sessao.assert_called_once()
+            self.assertEqual(tids_fechamento, [holder.worker_thread_id])
             self.assertIsNone(holder.automacao)
 
     @override_settings(PAP_WORKER_WARM_CONTEXT_ENABLED=False)
     def test_feature_flag_false_cai_em_cold_start(self):
         holder = PapWarmSessionHolder(automation_factory=_criar_automacao_fake)
+        self.addCleanup(holder.encerrar)
         ativar_holder_thread_atual(holder)
         self.assertIsNone(obter_holder_thread_atual())
 
@@ -272,21 +290,44 @@ class PapWarmSessionHolderTests(SimpleTestCase):
             inst_cold._fechar_sessao.assert_called_once()
 
     @override_settings(PAP_WORKER_WARM_CONTEXT_ENABLED=True)
-    def test_afinidade_thread_recusa_uso_de_outra_os_thread(self):
-        holder = PapWarmSessionHolder(automation_factory=_criar_automacao_fake)
-        erros = []
+    def test_afinidade_thread_dedicada_serializa_playwright_e_bloqueia_acesso_interno_cross_thread(self):
+        tids_observados = []
 
-        def _outra_thread():
-            try:
-                holder.obter_ou_iniciar(matricula_pap="TT900001", senha_pap="S3nh4#Fake")
-            except RuntimeError as exc:
-                erros.append(str(exc))
+        def _factory(**kwargs):
+            tids_observados.append(threading.get_ident())
+            return _criar_automacao_fake(**kwargs)
 
-        t = threading.Thread(target=_outra_thread)
-        t.start()
-        t.join(timeout=5)
-        self.assertEqual(len(erros), 1)
-        self.assertIn("OS thread", erros[0])
+        holder = PapWarmSessionHolder(automation_factory=_factory)
+        self.addCleanup(holder.encerrar)
+        main_tid = threading.get_ident()
+
+        # 1) Acesso interno direto fora da thread dedicada continua recusado
+        with self.assertRaises(RuntimeError) as ctx:
+            holder._garantir_mesma_thread()
+        self.assertIn("OS thread", str(ctx.exception))
+
+        # 2) Main thread não vê holder no thread_local (apenas a thread dedicada)
+        self.assertIsNone(obter_holder_thread_atual())
+        holder_na_dedicada = holder.executar_na_thread(obter_holder_thread_atual)
+        self.assertIs(holder_na_dedicada, holder)
+
+        # 3) Chamadas públicas vindas da main ou outra thread executam TODAS na mesma thread dedicada
+        with (
+            patch(
+                "crm_app.pap_session_store.obter_metadados_sessao_cache",
+                return_value={"updated_at": 1000.0, "has_pap_auth": True},
+            ),
+            patch(
+                "crm_app.pap_session_store.preparar_sessao_com_metadados",
+                return_value=("/tmp/pap_session_TT900001.json", "cache", 1000.0),
+            ),
+        ):
+            holder.obter_ou_iniciar(matricula_pap="TT900001", senha_pap="S3nh4#Fake")
+            tid_check = holder.executar_na_thread(threading.get_ident)
+
+        self.assertEqual(tids_observados, [holder.worker_thread_id])
+        self.assertEqual(tid_check, holder.worker_thread_id)
+        self.assertNotEqual(holder.worker_thread_id, main_tid)
 
 
 class PapWarmRenewalAndWorkerTests(TestCase):
@@ -315,13 +356,20 @@ class PapWarmRenewalAndWorkerTests(TestCase):
         from django.core.cache import cache
 
         criadas = []
+        tids_playwright = set()
 
         def _factory(**kwargs):
+            tids_playwright.add(threading.get_ident())
             inst = _criar_automacao_fake(**kwargs)
+            inst.garantir_sessao_ativa.side_effect = lambda *_a, **_k: (
+                tids_playwright.add(threading.get_ident()) or True,
+                "OK",
+            )
             criadas.append(inst)
             return inst
 
         holder = PapWarmSessionHolder(automation_factory=_factory)
+        self.addCleanup(holder.encerrar)
         with (
             patch(
                 "crm_app.pap_session_store.obter_metadados_sessao_cache",
@@ -333,7 +381,7 @@ class PapWarmRenewalAndWorkerTests(TestCase):
             ),
             patch("crm_app.services_pap_nio.PAPNioAutomation") as mock_cold_cls,
         ):
-            # 1) Job normal abre o holder quente
+            # 1) Job normal abre o holder quente na thread dedicada
             aut1, ok1, _ = holder.obter_ou_iniciar(
                 matricula_pap="TT881234",
                 senha_pap="S3nh4#Fake",
@@ -342,13 +390,15 @@ class PapWarmRenewalAndWorkerTests(TestCase):
             holder.finalizar_job(sucesso=True)
             self.assertEqual(len(criadas), 1)
 
-            # 2) Renovação preventiva no idle reaproveita o MESMO holder (sem 2º Chromium!)
+            # 2) Renovação preventiva no idle reaproveita o MESMO holder na thread dedicada
+            #    enquanto _alocar_bo/_liberar_bo rodam na main thread!
             ok_ren, msg_ren = renovar_sessao_bo(
                 self.robo,
                 warm_holder=holder,
             )
             self.assertTrue(ok_ren, msg_ren)
             self.assertEqual(len(criadas), 1)
+            self.assertEqual(tids_playwright, {holder.worker_thread_id})
             mock_cold_cls.assert_not_called()
             aut1.garantir_sessao_ativa.assert_called_once()
             self.assertGreaterEqual(aut1._persistir_storage_state.call_count, 2)
@@ -362,29 +412,50 @@ class PapWarmRenewalAndWorkerTests(TestCase):
             self.assertEqual((stats_idle or {}).get("tentados", 0), 0)
 
     @override_settings(PAP_WORKER_WARM_CONTEXT_ENABLED=True)
-    def test_run_pap_worker_executa_job_na_mesma_os_thread_quando_warm_ativo(self):
+    def test_run_pap_worker_isola_handler_na_thread_dedicada_e_persiste_orm_na_main_thread(self):
         from crm_app.management.commands.run_pap_worker import Command
         from crm_app.pap_job_fila import PapJobFila
 
         job = PapJobFila.objects.create(
             tipo="status_online",
             telefone="5521999990001",
-            payload={"telefone": "5521999990001"},
+            payload={"telefone": "5521999990001", "cpf": "12345678901"},
             status=PapJobFila.STATUS_PROCESSANDO,
         )
         main_tid = threading.get_ident()
-        job_tids = []
+        handler_tids = []
+        persist_tids = []
 
         holder = PapWarmSessionHolder(automation_factory=_criar_automacao_fake)
+        self.addCleanup(holder.encerrar)
         cmd = Command()
-        with patch(
-            "crm_app.management.commands.run_pap_worker.processar_job",
-            side_effect=lambda _j: job_tids.append(threading.get_ident()),
+
+        from crm_app.services import pap_job_processor as proc_mod
+
+        persist_orig = proc_mod._persistir_status_job
+
+        def _persist_espiao(*args, **kwargs):
+            persist_tids.append(threading.get_ident())
+            return persist_orig(*args, **kwargs)
+
+        with (
+            patch("crm_app.services.pap_job_processor._bloqueio_operadora", return_value=""),
+            patch.object(proc_mod, "_persistir_status_job", side_effect=_persist_espiao),
+            patch(
+                "crm_app.whatsapp_webhook_handler._executar_consulta_status_online_background",
+                side_effect=lambda *_a, **_k: handler_tids.append(threading.get_ident()),
+            ),
         ):
             travou = cmd._processar_com_timeout(job, 30, warm_holder=holder)
 
         self.assertFalse(travou)
-        self.assertEqual(job_tids, [main_tid])
+        # Handler Playwright rodou exclusivamente na thread dedicada do holder
+        self.assertEqual(handler_tids, [holder.worker_thread_id])
+        self.assertNotEqual(holder.worker_thread_id, main_tid)
+        # Persistência ORM do PapJobFila rodou exclusivamente na main thread limpa
+        self.assertEqual(persist_tids, [main_tid])
+        job.refresh_from_db()
+        self.assertEqual(job.status, PapJobFila.STATUS_CONCLUIDO)
 
     @override_settings(PAP_WORKER_WARM_CONTEXT_ENABLED=False)
     def test_run_pap_worker_usa_thread_dedicada_quando_flag_false(self):
@@ -412,8 +483,329 @@ class PapWarmRenewalAndWorkerTests(TestCase):
         self.assertNotEqual(job_tids[0], main_tid)
 
 
+class PapWarmAsyncioLoopIsolationTests(TransactionTestCase):
+    """Prova real com event loop asyncio ativo na thread Playwright (0 SynchronousOnlyOperation)."""
+
+    def setUp(self):
+        from django.core.cache import cache
+
+        cache.clear()
+        self.robo = CredencialRoboPAP.objects.create(
+            matricula="TT652271",
+            senha="S3nh4#Fake",
+            funcao="WHATSAPP_BOT",
+            ativo=True,
+            em_uso=False,
+        )
+
+    def tearDown(self):
+        ativar_holder_thread_atual(None)
+
+    @override_settings(
+        PAP_WORKER_WARM_CONTEXT_ENABLED=True,
+        PAP_SESSION_RENEWAL_ENABLED=True,
+        PAP_SESSION_RENEWAL_INTERVAL_MIN=45,
+        PAP_HEADLESS=True,
+    )
+    def test_ciclo_completo_com_event_loop_asyncio_real_na_thread_playwright_zero_synchronous_only_operation(self):
+        """Simula o efeito exato de sync_playwright().start(): event loop asyncio REAL
+        ativo na thread dedicada do Playwright durante todo o ciclo de vida:
+        obter_ou_iniciar -> job 1 (ORM/liberar_bo/histórico) -> finalizar_job ->
+        recuperar_jobs_pap_travados (main) -> job 2 quente (callback erro_contato) ->
+        renovar_sessao -> encerrar(), comprovando ZERO SynchronousOnlyOperation.
+        """
+        from crm_app.management.commands.run_pap_worker import Command
+        from crm_app.models import HistoricoConsultaAutomacaoPAP
+        from crm_app.pap_job_fila import PapJobFila, recuperar_jobs_pap_travados
+        from crm_app.pool_bo_pap import (
+            atualizar_historico_consulta_pap_resultado,
+            liberar_bo,
+            obter_login_bo,
+        )
+
+        criadas = []
+        tids_playwright = set()
+        prova_negativa_ok = []
+
+        def _factory(**kwargs):
+            tids_playwright.add(threading.get_ident())
+            inst = _criar_automacao_fake(**kwargs)
+            inst.garantir_sessao_ativa.side_effect = lambda *_a, **_k: (
+                tids_playwright.add(threading.get_ident()) or True,
+                "OK",
+            )
+            criadas.append(inst)
+            return inst
+
+        holder = PapWarmSessionHolder(automation_factory=_factory)
+        self.addCleanup(holder.encerrar)
+        main_tid = threading.get_ident()
+        cmd = Command()
+
+        def _rodar_sob_event_loop_real(fn):
+            """Executa `fn` dentro de um event loop asyncio REAL ativo na thread dedicada,
+            exatamente como o greenlet do Playwright Sync deixa `asyncio.get_running_loop()`."""
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            try:
+                async def _coro():
+                    return fn()
+
+                return loop.run_until_complete(_coro())
+            finally:
+                asyncio.set_event_loop(None)
+                loop.close()
+
+        # Envelopa o handler para manter um event loop asyncio REAL em execução
+        # dentro da thread dedicada do Playwright (igual ao sync_playwright().start()).
+        def _handler_job1(telefone: str, *_args):
+            def _dentro_do_loop():
+                # Prova negativa: ORM direto na thread com event loop REAL dispara SynchronousOnlyOperation!
+                try:
+                    CredencialRoboPAP.objects.count()
+                except SynchronousOnlyOperation:
+                    prova_negativa_ok.append(True)
+                else:
+                    raise AssertionError("Esperava SynchronousOnlyOperation em chamada ORM direta sob loop asyncio")
+
+                bo, err = obter_login_bo(telefone, None, tipo_automacao="credito")
+                self.assertIsNone(err)
+                self.assertIsNotNone(bo)
+
+                aut, gerenciada, ok, _msg = adquirir_automacao_pap(
+                    matricula_pap=bo.matricula,
+                    senha_pap=bo.senha,
+                    vendedor_nome="Credito-Job1",
+                )
+                self.assertTrue(gerenciada)
+                self.assertTrue(ok)
+                self.assertIsNotNone(aut)
+
+                # Simula callbacks ORM no meio/fim do job (liberar_bo + histórico + helper explícito)
+                liberar_automacao_pap(aut, gerenciada_pelo_holder=gerenciada, sucesso=True)
+                liberar_bo(bo.id, telefone)
+                atualizar_historico_consulta_pap_resultado(
+                    vendedor_telefone=telefone,
+                    bo_usuario=bo,
+                    tipo_automacao="credito",
+                    sucesso=True,
+                    mensagem_resultado="APROVADO",
+                )
+                total_hist = executar_orm_em_thread_limpa(
+                    lambda: HistoricoConsultaAutomacaoPAP.objects.filter(
+                        telefone_solicitante=telefone
+                    ).count()
+                )
+                self.assertEqual(total_hist, 1)
+
+            _rodar_sob_event_loop_real(_dentro_do_loop)
+
+        def _handler_job2_erro_contato(telefone: str, *_args):
+            """Reproduz exatamente o cenário das 21:58:38 (erro_contato no 2º job quente)."""
+            def _dentro_do_loop():
+                bo, err = obter_login_bo(telefone, None, tipo_automacao="status")
+                self.assertIsNone(err)
+                self.assertIsNotNone(bo)
+
+                aut, gerenciada, ok, _msg = adquirir_automacao_pap(
+                    matricula_pap=bo.matricula,
+                    senha_pap=bo.senha,
+                    vendedor_nome="Status-Job2",
+                )
+                self.assertTrue(gerenciada)
+                self.assertTrue(ok)
+                # Simula falha de negócio (erro_contato) encerrando automação + liberando BO + histórico
+                liberar_automacao_pap(aut, gerenciada_pelo_holder=gerenciada, sucesso=False)
+                liberar_bo(bo.id, telefone)
+                atualizar_historico_consulta_pap_resultado(
+                    vendedor_telefone=telefone,
+                    bo_usuario=bo,
+                    tipo_automacao="status",
+                    sucesso=False,
+                    mensagem_resultado="erro_contato simulado",
+                )
+
+            _rodar_sob_event_loop_real(_dentro_do_loop)
+
+        job1 = PapJobFila.objects.create(
+            tipo="status_online",
+            telefone="5521999991111",
+            payload={"telefone": "5521999991111", "cpf": "12345678901"},
+            status=PapJobFila.STATUS_PROCESSANDO,
+        )
+        job2 = PapJobFila.objects.create(
+            tipo="status_online",
+            telefone="5521999992222",
+            payload={"telefone": "5521999992222", "cpf": "12345678902"},
+            status=PapJobFila.STATUS_PROCESSANDO,
+        )
+
+        handlers_seq = iter([_handler_job1, _handler_job2_erro_contato])
+
+        with (
+            patch(
+                "crm_app.pap_session_store.obter_metadados_sessao_cache",
+                return_value={"updated_at": 1000.0, "has_pap_auth": True},
+            ),
+            patch(
+                "crm_app.pap_session_store.preparar_sessao_com_metadados",
+                return_value=("/tmp/pap_session_TT652271.json", "cache", 1000.0),
+            ),
+            patch("crm_app.services.pap_job_processor._bloqueio_operadora", return_value=""),
+            patch(
+                "crm_app.whatsapp_webhook_handler._executar_consulta_status_online_background",
+                side_effect=lambda *a, **k: next(handlers_seq)(*a, **k),
+            ),
+        ):
+            # 1) Job 1 sob event loop asyncio real na thread dedicada
+            travou1 = cmd._processar_com_timeout(job1, 30, warm_holder=holder)
+            self.assertFalse(travou1)
+            self.assertEqual(prova_negativa_ok, [True])
+
+            # Main thread livre de asyncio: recuperar_jobs_pap_travados() roda com 0 SynchronousOnlyOperation!
+            stats1 = recuperar_jobs_pap_travados()
+            self.assertIsInstance(stats1, dict)
+
+            # 2) Job 2 quente (reaproveita mesmo BrowserContext, simula erro_contato)
+            travou2 = cmd._processar_com_timeout(job2, 30, warm_holder=holder)
+            self.assertFalse(travou2)
+            stats2 = recuperar_jobs_pap_travados()
+            self.assertIsInstance(stats2, dict)
+
+            # 3) Renovação preventiva de 45 min no mesmo holder quente
+            ok_ren, msg_ren = renovar_sessao_bo(self.robo, warm_holder=holder)
+            self.assertTrue(ok_ren, msg_ren)
+
+            # 4) Shutdown limpo
+            holder.encerrar()
+
+        # Verificações finais: 0 SynchronousOnlyOperation, 1 único BrowserContext, 1 única OS thread dedicada
+        job1.refresh_from_db()
+        job2.refresh_from_db()
+        self.robo.refresh_from_db()
+        self.assertEqual(job1.status, PapJobFila.STATUS_CONCLUIDO)
+        self.assertEqual(job2.status, PapJobFila.STATUS_CONCLUIDO)
+        self.assertFalse(self.robo.em_uso)
+        self.assertEqual(len(criadas), 1)
+        self.assertEqual(tids_playwright, {holder.worker_thread_id})
+        self.assertNotIn(main_tid, tids_playwright)
+
+        historicos = list(
+            HistoricoConsultaAutomacaoPAP.objects.order_by("id").values_list(
+                "status_execucao", "mensagem_resultado"
+            )
+        )
+        self.assertEqual(
+            historicos,
+            [
+                (HistoricoConsultaAutomacaoPAP.STATUS_SUCESSO, "APROVADO"),
+                (HistoricoConsultaAutomacaoPAP.STATUS_ERRO, "erro_contato simulado"),
+            ],
+        )
+
+    @override_settings(
+        PAP_WORKER_WARM_CONTEXT_ENABLED=True,
+        ASSERTIVA_CREDITO_ENABLED=False,
+        PAP_HEADLESS=True,
+    )
+    def test_handler_real_credito_erro_contato_sob_event_loop_asyncio_zero_synchronous_only_operation(self):
+        """Reproduz o caminho exato das 21:58:38 (if erro_contato: em _executar_analise_credito_background_impl)
+        rodando na thread dedicada sob event loop asyncio REAL — garante 0 SynchronousOnlyOperation."""
+        from crm_app.models import (
+            AnaliseCreditoHistorico,
+            HistoricoConsultaAutomacaoPAP,
+            SessaoWhatsapp,
+        )
+        from crm_app.whatsapp_webhook_handler import _executar_analise_credito_background_impl
+        from usuarios.models import Usuario
+
+        usuario = Usuario.objects.create_user(
+            username="vendedor_credito_warm_test",
+            password="x",
+            matricula_pap="TT652271",
+        )
+        telefone = "5521999997777"
+        SessaoWhatsapp.objects.create(telefone=telefone, etapa="credito_cpf", dados_temp={"x": 1})
+
+        inst_fake = _criar_automacao_fake(matricula_pap="TT652271")
+        inst_fake._preparar_novo_pedido_etapa1.return_value = (True, "OK")
+        inst_fake.listar_matriculas_vendedor_no_pap.return_value = ["TT652271"]
+        inst_fake.obter_cache_matriculas_pap_dropdown.return_value = ["TT652271"]
+        inst_fake._concluir_novo_pedido_etapa1.return_value = (True, "OK")
+        inst_fake.validar_tela_pronta_para_cep.return_value = (True, "OK")
+        inst_fake.etapa3_cadastro_cliente.return_value = (True, "OK", None)
+        inst_fake.etapa4_contato.return_value = (
+            False,
+            "Erro de contato simulado (21:58:38)",
+            None,
+            None,
+        )
+
+        holder = PapWarmSessionHolder(automation_factory=lambda **_kw: inst_fake)
+        self.addCleanup(holder.encerrar)
+
+        class _ResultadoEnderecoFake:
+            sucesso = True
+            mensagem = "OK"
+            endereco = None
+            bloqueios: list[str] = []
+            usou_fallback = False
+
+        mensagens_enviadas: list[str] = []
+
+        def _rodar_em_loop():
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            try:
+                async def _coro():
+                    _executar_analise_credito_background_impl(
+                        telefone, usuario.id, "52998224725"
+                    )
+
+                loop.run_until_complete(_coro())
+            finally:
+                asyncio.set_event_loop(None)
+                loop.close()
+
+        with (
+            patch(
+                "crm_app.pap_session_store.obter_metadados_sessao_cache",
+                return_value={"updated_at": 1000.0, "has_pap_auth": True},
+            ),
+            patch(
+                "crm_app.pap_session_store.preparar_sessao_com_metadados",
+                return_value=("/tmp/pap_session_TT652271.json", "cache", 1000.0),
+            ),
+            patch(
+                "crm_app.services.credito_pap_service.consultar_viabilidade_com_fallback",
+                return_value=_ResultadoEnderecoFake(),
+            ),
+            patch(
+                "crm_app.controle_tts_service.obter_matricula_tt_para_credito_pap",
+                return_value="TT652271",
+            ),
+            patch("crm_app.controle_tts_service.registrar_uso_tt_credito"),
+            patch(
+                "crm_app.whatsapp_service.WhatsAppService.enviar_mensagem_texto",
+                side_effect=lambda _tel, txt, **_k: (mensagens_enviadas.append(txt) or True, "ok"),
+            ),
+        ):
+            holder.executar_na_thread(_rodar_em_loop)
+
+        self.robo.refresh_from_db()
+        self.assertFalse(self.robo.em_uso)
+        analise = AnaliseCreditoHistorico.objects.get(telefone_solicitante=telefone)
+        self.assertEqual(analise.status_execucao, AnaliseCreditoHistorico.STATUS_ERRO)
+        self.assertIn("Erro de contato simulado", analise.resultado_detalhe or "")
+        hist = HistoricoConsultaAutomacaoPAP.objects.get(telefone_solicitante=telefone)
+        self.assertEqual(hist.status_execucao, HistoricoConsultaAutomacaoPAP.STATUS_ERRO)
+        sessao = SessaoWhatsapp.objects.get(telefone=telefone)
+        self.assertEqual(sessao.etapa, "inicial")
+        self.assertTrue(any("Erro de contato simulado" in m for m in mensagens_enviadas))
+
+
 class PapWarmWatchdogTests(TransactionTestCase):
-    """Testes multi-thread do watchdog warm (usam TransactionTestCase para visibilidade entre threads)."""
+    """Testes multi-thread do timeout/reciclagem na thread dedicada (TransactionTestCase)."""
 
     def setUp(self):
         self.robo = CredencialRoboPAP.objects.create(
@@ -430,7 +822,7 @@ class PapWarmWatchdogTests(TransactionTestCase):
     @override_settings(
         PAP_WORKER_WARM_CONTEXT_ENABLED=True,
         PAP_WORKER_MIN_WATCHDOG_SECONDS=0.05,
-        PAP_WORKER_WATCHDOG_HARD_EXIT_SECONDS=10.0,
+        PAP_WORKER_WATCHDOG_HARD_EXIT_SECONDS=5.0,
     )
     def test_watchdog_warm_nao_libera_credencial_enquanto_job_ativo_e_so_libera_apos_reciclar(self):
         from crm_app.management.commands.run_pap_worker import Command
@@ -442,22 +834,26 @@ class PapWarmWatchdogTests(TransactionTestCase):
         job = PapJobFila.objects.create(
             tipo="status_online",
             telefone="5521999990003",
-            payload={"telefone": "5521999990003"},
+            payload={"telefone": "5521999990003", "cpf": "12345678901"},
             status=PapJobFila.STATUS_PROCESSANDO,
         )
 
         watchdog_disparou = threading.Event()
         eventos: list[str] = []
         em_uso_durante_job: list[bool] = []
+        reciclar_tids: list[int] = []
+        handler_tids: list[int] = []
 
         holder = PapWarmSessionHolder(automation_factory=_criar_automacao_fake)
-        reciclar_orig = holder.reciclar
+        self.addCleanup(holder.encerrar)
+        reciclar_orig = holder._reciclar_interno
 
         def _reciclar_espiao(**kwargs):
+            reciclar_tids.append(threading.get_ident())
             eventos.append("holder_reciclou")
             return reciclar_orig(**kwargs)
 
-        holder.reciclar = _reciclar_espiao  # type: ignore[method-assign]
+        holder._reciclar_interno = _reciclar_espiao  # type: ignore[method-assign]
 
         cmd = Command()
         tratar_orig = cmd._tratar_timeout_job
@@ -472,29 +868,41 @@ class PapWarmWatchdogTests(TransactionTestCase):
             eventos.append("credencial_liberada")
             liberar_orig(j)
 
-        def _job_lento(_j):
-            self.assertTrue(watchdog_disparou.wait(timeout=3.0), "watchdog deveria ter disparado")
-            # Enquanto o job/Chromium ainda está vivo na main thread, em_uso DEVE permanecer True!
+        def _job_lento(*_args, **_kwargs):
+            handler_tids.append(threading.get_ident())
+            self.assertTrue(
+                watchdog_disparou.wait(timeout=3.0),
+                "timeout deveria ter disparado",
+            )
+            # Enquanto o job/Chromium ainda está ativo na thread dedicada, em_uso DEVE permanecer True!
             self.robo.refresh_from_db()
             em_uso_durante_job.append(self.robo.em_uso)
 
         with (
+            patch("crm_app.services.pap_job_processor._bloqueio_operadora", return_value=""),
             patch.object(cmd, "_tratar_timeout_job", side_effect=_tratar_espiao),
             patch.object(cmd, "_liberar_locks_timeout_job", side_effect=_liberar_espiao),
             patch("crm_app.management.commands.run_pap_worker._notificar_falha_definitiva"),
-            patch("crm_app.management.commands.run_pap_worker.processar_job", side_effect=_job_lento),
+            patch(
+                "crm_app.whatsapp_webhook_handler._executar_consulta_status_online_background",
+                side_effect=_job_lento,
+            ),
         ):
             travou = cmd._processar_com_timeout(job, 0.05, warm_holder=holder)
 
         self.assertTrue(travou)
-        # 1) Durante o job vivo, a credencial NÃO foi liberada (zero corrida com VENDER)
+        # 1) Job e reciclagem rodaram na MESMA OS thread dedicada do holder (nunca na main thread)
+        self.assertEqual(handler_tids, [holder.worker_thread_id])
+        self.assertEqual(reciclar_tids, [holder.worker_thread_id])
+        self.assertNotEqual(holder.worker_thread_id, threading.get_ident())
+        # 2) Durante o job vivo, a credencial NÃO foi liberada (zero corrida com VENDER)
         self.assertEqual(em_uso_durante_job, [True])
-        # 2) Ordem estrita: watchdog (liberar=False) -> holder.reciclar() -> liberar locks
+        # 3) Ordem estrita: timeout (liberar=False) -> holder.reciclar() na thread dedicada -> liberar locks
         self.assertEqual(
             eventos,
             ["watchdog_tratou(liberar=False)", "holder_reciclou", "credencial_liberada"],
         )
-        # 3) Após reciclagem na main thread, credencial foi liberada e job marcado como erro
+        # 4) Após reciclagem na thread dedicada, credencial foi liberada e job marcado como erro
         self.robo.refresh_from_db()
         self.assertFalse(self.robo.em_uso)
         job.refresh_from_db()
@@ -538,11 +946,11 @@ class PapWarmWatchdogTests(TransactionTestCase):
         job = PapJobFila.objects.create(
             tipo="status_online",
             telefone="5521999990004",
-            payload={"telefone": "5521999990004"},
+            payload={"telefone": "5521999990004", "cpf": "12345678901"},
             status=PapJobFila.STATUS_PROCESSANDO,
         )
 
-        hard_exit_chamado = threading.Event()
+        liberar_zumbi = threading.Event()
         em_uso_no_hard_exit: list[bool] = []
         cmd = Command()
         holder = PapWarmSessionHolder(automation_factory=_criar_automacao_fake)
@@ -550,17 +958,25 @@ class PapWarmWatchdogTests(TransactionTestCase):
         def _fake_exit(code: int = 1):
             self.robo.refresh_from_db()
             em_uso_no_hard_exit.append(self.robo.em_uso)
-            hard_exit_chamado.set()
+            liberar_zumbi.set()
 
-        def _job_zumbi(_j):
-            self.assertTrue(hard_exit_chamado.wait(timeout=3.0), "hard-exit deveria disparar")
+        def _job_zumbi(*_args, **_kwargs):
+            liberar_zumbi.wait(timeout=3.0)
 
         with (
+            patch("crm_app.services.pap_job_processor._bloqueio_operadora", return_value=""),
             patch.object(cmd, "_forcar_saida_zumbi", side_effect=_fake_exit),
             patch("crm_app.management.commands.run_pap_worker._notificar_falha_definitiva"),
-            patch("crm_app.management.commands.run_pap_worker.processar_job", side_effect=_job_zumbi),
+            patch(
+                "crm_app.whatsapp_webhook_handler._executar_consulta_status_online_background",
+                side_effect=_job_zumbi,
+            ),
         ):
             cmd._processar_com_timeout(job, 0.05, warm_holder=holder)
+
+        # Libera e encerra a thread dedicada após o teste
+        liberar_zumbi.set()
+        holder.encerrar(timeout=3.0)
 
         # No momento do hard-exit (processo ainda vivo), em_uso permanecia True
         self.assertEqual(em_uso_no_hard_exit, [True])
@@ -582,4 +998,3 @@ class PapWarmWatchdogTests(TransactionTestCase):
         self.assertFalse(self.robo.em_uso)
         self.assertTrue(esteira.em_uso)
         self.assertTrue(outro_bot_recente.em_uso)
-

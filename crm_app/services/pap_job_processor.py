@@ -3,8 +3,10 @@ Processamento de jobs da fila PAP (serviço dedicado).
 """
 from __future__ import annotations
 
+from concurrent.futures import TimeoutError as FuturesTimeoutError
 import logging
 import traceback
+from typing import Callable, Optional
 
 from django.utils import timezone
 
@@ -84,7 +86,11 @@ def _notificar_falha_definitiva(job: PapJobFila) -> None:
         )
 
 
-def _executar_handler(job: PapJobFila) -> None:
+def _executar_handler(
+    job: PapJobFila,
+    *,
+    handler_executor: Optional[Callable[[Callable[[], None]], None]] = None,
+) -> None:
     from crm_app.whatsapp_webhook_handler import (
         _executar_analise_credito_background,
         _executar_consulta_pedido_background,
@@ -92,6 +98,7 @@ def _executar_handler(job: PapJobFila) -> None:
         _executar_envio_link_pagamento_background,
     )
 
+    # Barreira de operadora roda na thread chamadora (main thread limpa, sem Playwright).
     bloqueio = _bloqueio_operadora(job)
     if bloqueio:
         logger.warning(
@@ -132,7 +139,11 @@ def _executar_handler(job: PapJobFila) -> None:
     handler = handlers.get(job.tipo)
     if not handler:
         raise ValueError(f"Tipo de job PAP desconhecido: {job.tipo}")
-    handler(job.payload or {})
+    payload = job.payload or {}
+    if handler_executor is not None:
+        handler_executor(lambda: handler(payload))
+    else:
+        handler(payload)
 
 
 def _persistir_status_job(
@@ -177,12 +188,21 @@ def _persistir_status_job(
         PapJobFila.objects.filter(pk=job.id).update(**update_kwargs)
 
 
-def processar_job(job: PapJobFila) -> bool:
-    """Executa um job e atualiza status. Retorna True se concluído."""
+def processar_job(
+    job: PapJobFila,
+    *,
+    handler_executor: Optional[Callable[[Callable[[], None]], None]] = None,
+) -> bool:
+    """Executa um job e atualiza status na thread chamadora (main thread limpa).
+
+    Quando `handler_executor` é informado (modo warm), somente o handler
+    Playwright é despachado para a thread dedicada; todo o ORM de fila/status
+    permanece na thread chamadora livre de event loop asyncio.
+    """
     force_close_db_connections()
     try:
         logger.info("[PAP_WORKER] Processando job %s tipo=%s", job.id, job.tipo)
-        _executar_handler(job)
+        _executar_handler(job, handler_executor=handler_executor)
         _persistir_status_job(
             job,
             status=PapJobFila.STATUS_CONCLUIDO,
@@ -190,6 +210,9 @@ def processar_job(job: PapJobFila) -> bool:
             concluir=True,
         )
         return True
+    except FuturesTimeoutError:
+        # Timeout gerenciado pelo watchdog do run_pap_worker (não sobreescrever status aqui).
+        raise
     except Exception as exc:
         tb = traceback.format_exc()
         logger.error("[PAP_WORKER] Erro job %s: %s", job.id, exc)

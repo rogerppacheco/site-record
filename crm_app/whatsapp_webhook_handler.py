@@ -801,24 +801,11 @@ def _iniciar_fluxo_credito(telefone: str, sessao) -> str:
 
 def _run_django_sync(func, timeout_seconds: int = 120):
     """Executa operações Django/ORM/WhatsApp em thread sem event loop (evita SynchronousOnlyOperation após Playwright)."""
-    import queue
-    q = queue.Queue()
-    def worker():
-        try:
-            import django.db
-            django.db.close_old_connections()
-            func()
-            q.put(None)
-        except Exception as e:
-            q.put(e)
-    t = threading.Thread(target=worker)
-    t.start()
-    t.join(timeout=timeout_seconds)
-    if not q.empty():
-        exc = q.get()
-        if exc is not None:
-            raise exc
-    elif t.is_alive():
+    from crm_app.pap_worker_warm_session import executar_orm_em_thread_limpa
+
+    try:
+        executar_orm_em_thread_limpa(func, timeout_seconds=float(timeout_seconds))
+    except TimeoutError:
         logger.error(
             "[Webhook] _run_django_sync expirou após %ss — resposta WhatsApp pode não ter sido enviada.",
             timeout_seconds,
@@ -826,26 +813,10 @@ def _run_django_sync(func, timeout_seconds: int = 120):
 
 
 def _run_orm_returning(callable, timeout_seconds: int = 60):
-    """Executa callable ORM em thread dedicada e retorna o valor (após Playwright async context)."""
-    result: list = [None]
-    exc_holder: list = [None]
+    """Executa callable ORM em thread limpa sem event loop e retorna o valor (seguro com Playwright warm)."""
+    from crm_app.pap_worker_warm_session import executar_orm_em_thread_limpa
 
-    def worker() -> None:
-        try:
-            import django.db
-            django.db.close_old_connections()
-            result[0] = callable()
-        except Exception as e:
-            exc_holder[0] = e
-
-    t = threading.Thread(target=worker, name="orm-sync-returning")
-    t.start()
-    t.join(timeout=timeout_seconds)
-    if exc_holder[0]:
-        raise exc_holder[0]
-    if t.is_alive():
-        raise TimeoutError(f"_run_orm_returning expirou após {timeout_seconds}s")
-    return result[0]
+    return executar_orm_em_thread_limpa(callable, timeout_seconds=float(timeout_seconds))
 
 
 def _executar_analise_credito_background_impl(telefone: str, usuario_id: int, documento: str, cpf_representante: str = None):
@@ -889,52 +860,45 @@ def _executar_analise_credito_background_impl(telefone: str, usuario_id: int, do
     from crm_app.cadastro_venda_whatsapp import validar_cpf_ou_cnpj_whatsapp
     import re
 
-    usuario = Usuario.objects.get(id=usuario_id)
+    usuario = _run_orm_returning(lambda: Usuario.objects.get(id=usuario_id))
     documento_limpo = re.sub(r'\D', '', documento or "")
     if len(documento_limpo) not in (11, 14):
-        WhatsAppService().enviar_mensagem_texto(telefone, "❌ Documento inválido (use CPF com 11 dígitos ou CNPJ com 14 dígitos). Digite *CRÉDITO* para tentar novamente.")
-        try:
-            s = SessaoWhatsapp.objects.get(telefone=telefone)
-            s.etapa = 'inicial'
-            s.dados_temp = {}
-            s.save()
-        except Exception:
-            pass
+        def _doc_invalido_len() -> None:
+            WhatsAppService().enviar_mensagem_texto(telefone, "❌ Documento inválido (use CPF com 11 dígitos ou CNPJ com 14 dígitos). Digite *CRÉDITO* para tentar novamente.")
+            _resetar_sessao_credito(telefone)
+
+        _run_django_sync(_doc_invalido_len)
         return
 
     # Validar documento (CPF/CNPJ) antes de abrir PAP — falha rápida, evita timeout na Etapa 3
     doc_validado, err_val = validar_cpf_ou_cnpj_whatsapp(documento)
     if err_val or not doc_validado:
-        WhatsAppService().enviar_mensagem_texto(telefone, "❌ Documento inválido. Digite um CPF (11) ou CNPJ (14) válido. Digite *CRÉDITO* para tentar novamente.")
-        try:
-            s = SessaoWhatsapp.objects.get(telefone=telefone)
-            s.etapa = 'inicial'
-            s.dados_temp = {}
-            s.save()
-        except Exception:
-            pass
+        def _doc_invalido_val() -> None:
+            WhatsAppService().enviar_mensagem_texto(telefone, "❌ Documento inválido. Digite um CPF (11) ou CNPJ (14) válido. Digite *CRÉDITO* para tentar novamente.")
+            _resetar_sessao_credito(telefone)
+
+        _run_django_sync(_doc_invalido_val)
         return
     documento_limpo = doc_validado
     cpf_rep_limpo = re.sub(r'\D', '', str(cpf_representante or ""))
     if len(documento_limpo) == 14 and len(cpf_rep_limpo) != 11:
-        WhatsAppService().enviar_mensagem_texto(
-            telefone,
-            "❌ Para consulta por CNPJ, preciso do CPF do representante legal (11 dígitos). Digite *CRÉDITO* para tentar novamente.",
-        )
-        try:
-            s = SessaoWhatsapp.objects.get(telefone=telefone)
-            s.etapa = 'inicial'
-            s.dados_temp = {}
-            s.save()
-        except Exception:
-            pass
+        def _cnpj_sem_rep() -> None:
+            WhatsAppService().enviar_mensagem_texto(
+                telefone,
+                "❌ Para consulta por CNPJ, preciso do CPF do representante legal (11 dígitos). Digite *CRÉDITO* para tentar novamente.",
+            )
+            _resetar_sessao_credito(telefone)
+
+        _run_django_sync(_cnpj_sem_rep)
         return
 
-    analise_historico = AnaliseCreditoHistorico.objects.create(
-        usuario=usuario,
-        cpf_consultado=documento_limpo,
-        telefone_solicitante=telefone,
-        status_execucao=AnaliseCreditoHistorico.STATUS_PENDENTE,
+    analise_historico = _run_orm_returning(
+        lambda: AnaliseCreditoHistorico.objects.create(
+            usuario=usuario,
+            cpf_consultado=documento_limpo,
+            telefone_solicitante=telefone,
+            status_execucao=AnaliseCreditoHistorico.STATUS_PENDENTE,
+        )
     )
 
     # Preenchido durante a automação (endereço/contatos efetivamente usados) e
@@ -942,14 +906,16 @@ def _executar_analise_credito_background_impl(telefone: str, usuario_id: int, do
     registro_execucao: dict[str, Any] = {}
 
     def _atualizar_analise_historico(**campos: Any) -> None:
-        """Persiste cada etapa sem perder a consulta se o PAP falhar depois."""
+        """Persiste cada etapa sem perder a consulta se o PAP falhar depois (seguro sob event loop)."""
         from django.utils import timezone
 
-        campos = {**registro_execucao, **campos}
-        campos["atualizado_em"] = timezone.now()
-        AnaliseCreditoHistorico.objects.filter(
-            pk=analise_historico.pk
-        ).update(**campos)
+        campos_update = {**registro_execucao, **campos}
+        campos_update["atualizado_em"] = timezone.now()
+        _run_django_sync(
+            lambda: AnaliseCreditoHistorico.objects.filter(
+                pk=analise_historico.pk
+            ).update(**campos_update)
+        )
 
     dados_assertiva: Optional[DadosCreditoAssertiva] = None
     if getattr(settings, "ASSERTIVA_CREDITO_ENABLED", False):
@@ -1017,53 +983,68 @@ def _executar_analise_credito_background_impl(telefone: str, usuario_id: int, do
 
     bo_usuario, msg_erro = obter_login_bo(telefone, None, tipo_automacao='credito')
     if not bo_usuario:
-        _atualizar_analise_historico(
-            status_execucao=AnaliseCreditoHistorico.STATUS_ERRO,
-            resultado_detalhe=(msg_erro or "Login PAP indisponível")[:200],
-        )
-        if msg_erro == MSG_TODOS_ACESSOS_EM_USO:
-            WhatsAppService().enviar_mensagem_texto(telefone, obter_mensagem_fila_ocupado(telefone, 'credito'))
-        else:
-            WhatsAppService().enviar_mensagem_texto(telefone, f"{msg_erro}\n\nDigite *CRÉDITO* para tentar novamente.")
-        try:
-            s = SessaoWhatsapp.objects.get(telefone=telefone)
-            s.etapa = 'inicial'
-            s.dados_temp = {}
-            s.save()
-        except Exception:
-            pass
+        def _sem_bo_credito() -> None:
+            _atualizar_analise_historico(
+                status_execucao=AnaliseCreditoHistorico.STATUS_ERRO,
+                resultado_detalhe=(msg_erro or "Login PAP indisponível")[:200],
+            )
+            if msg_erro == MSG_TODOS_ACESSOS_EM_USO:
+                WhatsAppService().enviar_mensagem_texto(telefone, obter_mensagem_fila_ocupado(telefone, 'credito'))
+            else:
+                WhatsAppService().enviar_mensagem_texto(telefone, f"{msg_erro}\n\nDigite *CRÉDITO* para tentar novamente.")
+            _resetar_sessao_credito(telefone)
+
+        _run_django_sync(_sem_bo_credito)
         return
 
     automacao = None
     tempo_inicio = time.time()
     tempos = {}  # medição por etapa para reduzir tempo (meta: < 1 min)
     def _marcar_hist(sucesso: bool, mensagem: str = ""):
-        try:
-            atualizar_historico_consulta_pap_resultado(
-                vendedor_telefone=telefone,
-                bo_usuario=bo_usuario,
-                tipo_automacao='credito',
-                sucesso=sucesso,
-                mensagem_resultado=mensagem,
-            )
-            _atualizar_analise_historico(
-                status_execucao=(
-                    AnaliseCreditoHistorico.STATUS_SUCESSO
-                    if sucesso
-                    else AnaliseCreditoHistorico.STATUS_ERRO
-                ),
-                resultado_detalhe=(mensagem or "")[:200] or None,
-            )
-        except Exception:
-            logger.exception(
-                "[CRÉDITO] Falha ao atualizar histórico da consulta %s",
-                analise_historico.pk,
-            )
+        def _exec_hist() -> None:
+            try:
+                atualizar_historico_consulta_pap_resultado(
+                    vendedor_telefone=telefone,
+                    bo_usuario=bo_usuario,
+                    tipo_automacao='credito',
+                    sucesso=sucesso,
+                    mensagem_resultado=mensagem,
+                )
+                _atualizar_analise_historico(
+                    status_execucao=(
+                        AnaliseCreditoHistorico.STATUS_SUCESSO
+                        if sucesso
+                        else AnaliseCreditoHistorico.STATUS_ERRO
+                    ),
+                    resultado_detalhe=(mensagem or "")[:200] or None,
+                )
+            except Exception:
+                logger.exception(
+                    "[CRÉDITO] Falha ao atualizar histórico da consulta %s",
+                    analise_historico.pk,
+                )
+
+        _run_django_sync(_exec_hist)
+
+    def _finalizar_falha_credito(mensagem_hist: str, texto_wpp: str) -> None:
+        """Encerra automação e executa ORM/WhatsApp em thread limpa (evita SynchronousOnlyOperation)."""
+        _encerrar_automacao(sucesso_job=False)
+
+        def _cleanup_falha() -> None:
+            liberar_bo(bo_usuario.id, telefone)
+            _marcar_hist(False, mensagem_hist)
+            WhatsAppService().enviar_mensagem_texto(telefone, texto_wpp)
+            _resetar_sessao_credito(telefone)
+
+        _run_django_sync(_cleanup_falha)
+
     try:
         bo_primeiro_nome = _primeiro_nome_usuario(bo_usuario)
-        WhatsAppService().enviar_mensagem_texto(
-            telefone,
-            f"🙋‍♂️ Sou o BO *{bo_primeiro_nome}* e vou tratar sua consulta.\n\n⏳ Consultando crédito no PAP... Aguarde.",
+        _run_django_sync(
+            lambda: WhatsAppService().enviar_mensagem_texto(
+                telefone,
+                f"🙋‍♂️ Sou o BO *{bo_primeiro_nome}* e vou tratar sua consulta.\n\n⏳ Consultando crédito no PAP... Aguarde.",
+            )
         )
         headless = getattr(settings, 'PAP_HEADLESS', True)
         # Crédito precisa ser rápido: screenshots/trace desativados por padrão neste fluxo.
@@ -1113,11 +1094,10 @@ def _executar_analise_credito_background_impl(telefone: str, usuario_id: int, do
             sucesso, msg = automacao.iniciar_sessao()
         tempos['login'] = round(time.time() - t0, 1)
         if not sucesso:
-            _encerrar_automacao(sucesso_job=False)
-            liberar_bo(bo_usuario.id, telefone)
-            _marcar_hist(False, msg)
-            WhatsAppService().enviar_mensagem_texto(telefone, f"❌ Erro ao acessar PAP: {msg}\n\nDigite *CRÉDITO* para tentar novamente.")
-            _resetar_sessao_credito(telefone)
+            _finalizar_falha_credito(
+                msg,
+                f"❌ Erro ao acessar PAP: {msg}\n\nDigite *CRÉDITO* para tentar novamente.",
+            )
             return
         logger.info("[CRÉDITO] Tempo: login=%ss (acumulado=%ss)", tempos['login'], round(time.time() - tempo_inicio, 1))
 
@@ -1130,14 +1110,10 @@ def _executar_analise_credito_background_impl(telefone: str, usuario_id: int, do
 
         ok_prep, msg_prep = automacao._preparar_novo_pedido_etapa1()
         if not ok_prep:
-            _encerrar_automacao(sucesso_job=False)
-            liberar_bo(bo_usuario.id, telefone)
-            _marcar_hist(False, msg_prep)
-            WhatsAppService().enviar_mensagem_texto(
-                telefone,
+            _finalizar_falha_credito(
+                msg_prep,
                 f"❌ Erro ao iniciar pedido: {msg_prep}\n\nDigite *CRÉDITO* para tentar novamente.",
             )
-            _resetar_sessao_credito(telefone)
             return
 
         # Sempre lê a lista real do PDV e percorre em sequência (1º, 2º…).
@@ -1238,11 +1214,10 @@ def _executar_analise_credito_background_impl(telefone: str, usuario_id: int, do
             break
         tempos['pedido'] = round(time.time() - t0, 1)
         if not sucesso:
-            _encerrar_automacao(sucesso_job=False)
-            liberar_bo(bo_usuario.id, telefone)
-            _marcar_hist(False, msg)
-            WhatsAppService().enviar_mensagem_texto(telefone, f"❌ Erro ao iniciar pedido: {msg}\n\nDigite *CRÉDITO* para tentar novamente.")
-            _resetar_sessao_credito(telefone)
+            _finalizar_falha_credito(
+                msg,
+                f"❌ Erro ao iniciar pedido: {msg}\n\nDigite *CRÉDITO* para tentar novamente.",
+            )
             return
         logger.info("[CRÉDITO] Tempo: pedido=%ss (acumulado=%ss)", tempos['pedido'], round(time.time() - tempo_inicio, 1))
 
@@ -1250,11 +1225,10 @@ def _executar_analise_credito_background_impl(telefone: str, usuario_id: int, do
         ok_tela, msg_tela = automacao.validar_tela_pronta_para_cep()
         tempos['tela'] = round(time.time() - t0, 1)
         if not ok_tela:
-            _encerrar_automacao(sucesso_job=False)
-            liberar_bo(bo_usuario.id, telefone)
-            _marcar_hist(False, msg_tela)
-            WhatsAppService().enviar_mensagem_texto(telefone, f"❌ Página não pronta: {msg_tela}\n\nDigite *CRÉDITO* para tentar novamente.")
-            _resetar_sessao_credito(telefone)
+            _finalizar_falha_credito(
+                msg_tela,
+                f"❌ Página não pronta: {msg_tela}\n\nDigite *CRÉDITO* para tentar novamente.",
+            )
             return
         logger.info("[CRÉDITO] Tempo: tela=%ss (acumulado=%ss)", tempos['tela'], round(time.time() - tempo_inicio, 1))
 
@@ -1288,15 +1262,11 @@ def _executar_analise_credito_background_impl(telefone: str, usuario_id: int, do
         logger.info("[CRÉDITO] Tempo: etapa2=%ss (acumulado=%ss)", tempos['etapa2'], round(time.time() - tempo_inicio, 1))
 
         if not sucesso:
-            _encerrar_automacao(sucesso_job=False)
-            liberar_bo(bo_usuario.id, telefone)
-            _marcar_hist(False, msg)
             prefixo = "" if (msg or "").lstrip().startswith("❌") else "❌ "
-            WhatsAppService().enviar_mensagem_texto(
-                telefone,
+            _finalizar_falha_credito(
+                msg,
                 f"{prefixo}{msg}\n\nDigite *CRÉDITO* para tentar novamente.",
             )
-            _resetar_sessao_credito(telefone)
             return
         if resultado_endereco.usou_fallback:
             logger.warning(
@@ -1369,15 +1339,11 @@ def _executar_analise_credito_background_impl(telefone: str, usuario_id: int, do
                 )
         tempos['etapa3'] = round(time.time() - t0, 1)
         if not sucesso:
-            _encerrar_automacao(sucesso_job=False)
-            liberar_bo(bo_usuario.id, telefone)
-            _marcar_hist(False, msg)
             prefixo = "" if (msg or "").lstrip().startswith("❌") else "❌ "
-            WhatsAppService().enviar_mensagem_texto(
-                telefone,
+            _finalizar_falha_credito(
+                msg,
                 f"{prefixo}{msg}\n\nDigite *CRÉDITO* para tentar novamente.",
             )
-            _resetar_sessao_credito(telefone)
             return
         logger.info("[CRÉDITO] Tempo: etapa3=%ss (acumulado=%ss)", tempos['etapa3'], round(time.time() - tempo_inicio, 1))
 
@@ -1429,9 +1395,6 @@ def _executar_analise_credito_background_impl(telefone: str, usuario_id: int, do
         registro_execucao["origem_contato"] = seletor_contatos.origem_contato
         registro_execucao["contato_utilizado"] = contato.como_dict()
         if erro_contato:
-            _encerrar_automacao(sucesso_job=False)
-            liberar_bo(bo_usuario.id, telefone)
-            _marcar_hist(False, erro_contato)
             if erro_contato.lstrip().startswith("❌"):
                 texto_erro = f"{erro_contato}\n\nDigite *CRÉDITO* para tentar novamente."
             else:
@@ -1439,8 +1402,7 @@ def _executar_analise_credito_background_impl(telefone: str, usuario_id: int, do
                     f"❌ Erro na análise: {erro_contato}\n\n"
                     "Digite *CRÉDITO* para tentar novamente."
                 )
-            WhatsAppService().enviar_mensagem_texto(telefone, texto_erro)
-            _resetar_sessao_credito(telefone)
+            _finalizar_falha_credito(erro_contato, texto_erro)
             return
         tempos['etapa4'] = round(time.time() - t0, 1)
         logger.info("[CRÉDITO] Tempo: etapa4=%ss (acumulado=%ss)", tempos['etapa4'], round(time.time() - tempo_inicio, 1))
@@ -1529,14 +1491,17 @@ def _executar_analise_credito_background_impl(telefone: str, usuario_id: int, do
 
 
 def _resetar_sessao_credito(telefone: str):
-    try:
-        from crm_app.models import SessaoWhatsapp
-        s = SessaoWhatsapp.objects.get(telefone=telefone)
-        s.etapa = 'inicial'
-        s.dados_temp = {}
-        s.save()
-    except Exception:
-        pass
+    def _exec() -> None:
+        try:
+            from crm_app.models import SessaoWhatsapp
+            s = SessaoWhatsapp.objects.get(telefone=telefone)
+            s.etapa = 'inicial'
+            s.dados_temp = {}
+            s.save()
+        except Exception:
+            pass
+
+    _run_django_sync(_exec, timeout_seconds=15)
 
 
 def _executar_analise_credito_background(telefone: str, usuario_id: int, documento: str, cpf_representante: str = None):
@@ -1547,7 +1512,10 @@ def _executar_analise_credito_background(telefone: str, usuario_id: int, documen
         try:
             from crm_app.whatsapp_service import WhatsAppService
             msg_erro = f"❌ Ocorreu um erro interno ao consultar o crédito: {e}\n\nDigite *CRÉDITO* para tentar novamente."
-            WhatsAppService().enviar_mensagem_texto(telefone, msg_erro)
+            _run_django_sync(
+                lambda: WhatsAppService().enviar_mensagem_texto(telefone, msg_erro),
+                timeout_seconds=30,
+            )
         except Exception as e2:
             logger.error("[CRÉDITO] Falha ao enviar erro ao usuário: %s", e2)
         _run_django_sync(lambda: _resetar_sessao_credito(telefone), timeout_seconds=10)
@@ -1739,14 +1707,17 @@ def _iniciar_fluxo_pedido(telefone: str, sessao) -> str:
 
 
 def _resetar_sessao_pedido(telefone: str):
-    try:
-        from crm_app.models import SessaoWhatsapp
-        s = SessaoWhatsapp.objects.get(telefone=telefone)
-        s.etapa = 'inicial'
-        s.dados_temp = {}
-        s.save()
-    except Exception:
-        pass
+    def _exec() -> None:
+        try:
+            from crm_app.models import SessaoWhatsapp
+            s = SessaoWhatsapp.objects.get(telefone=telefone)
+            s.etapa = 'inicial'
+            s.dados_temp = {}
+            s.save()
+        except Exception:
+            pass
+
+    _run_django_sync(_exec, timeout_seconds=15)
 
 
 def _executar_consulta_pedido_background(telefone: str, usuario_id: int, cpf: str):
@@ -1768,26 +1739,32 @@ def _executar_consulta_pedido_background(telefone: str, usuario_id: int, cpf: st
     )
     from crm_app.whatsapp_service import WhatsAppService
 
-    usuario = Usuario.objects.get(id=usuario_id)
+    usuario = _run_orm_returning(lambda: Usuario.objects.get(id=usuario_id))
     cpf_limpo = re.sub(r'\D', '', cpf)
     if len(cpf_limpo) not in (11, 14):
-        WhatsAppService().enviar_mensagem_texto(
-            telefone,
-            "❌ CPF/CNPJ inválido (precisa 11 ou 14 dígitos). Digite *PEDIDO* para tentar novamente."
-        )
-        _resetar_sessao_pedido(telefone)
+        def _cpf_invalido_pedido() -> None:
+            WhatsAppService().enviar_mensagem_texto(
+                telefone,
+                "❌ CPF/CNPJ inválido (precisa 11 ou 14 dígitos). Digite *PEDIDO* para tentar novamente."
+            )
+            _resetar_sessao_pedido(telefone)
+
+        _run_django_sync(_cpf_invalido_pedido)
         return
 
     bo_usuario, msg_erro = obter_login_bo(telefone, None, tipo_automacao='pedido')
     if not bo_usuario:
-        if msg_erro == MSG_TODOS_ACESSOS_EM_USO:
-            WhatsAppService().enviar_mensagem_texto(telefone, obter_mensagem_fila_ocupado(telefone, 'pedido'))
-        else:
-            WhatsAppService().enviar_mensagem_texto(
-                telefone,
-                f"{msg_erro}\n\nDigite *PEDIDO* para tentar novamente."
-            )
-        _resetar_sessao_pedido(telefone)
+        def _sem_bo_pedido() -> None:
+            if msg_erro == MSG_TODOS_ACESSOS_EM_USO:
+                WhatsAppService().enviar_mensagem_texto(telefone, obter_mensagem_fila_ocupado(telefone, 'pedido'))
+            else:
+                WhatsAppService().enviar_mensagem_texto(
+                    telefone,
+                    f"{msg_erro}\n\nDigite *PEDIDO* para tentar novamente."
+                )
+            _resetar_sessao_pedido(telefone)
+
+        _run_django_sync(_sem_bo_pedido)
         return
 
     automacao = None
@@ -2011,20 +1988,23 @@ def _executar_consulta_status_online_background(
         return
     bo_usuario, msg_erro = obter_login_bo(telefone, None, tipo_automacao='status')
     if not bo_usuario:
-        if msg_erro == MSG_TODOS_ACESSOS_EM_USO:
-            WhatsAppService().enviar_mensagem_texto(telefone, obter_mensagem_fila_ocupado(telefone, 'status'))
-        else:
-            WhatsAppService().enviar_mensagem_texto(
-                telefone,
-                f"{msg_erro}\n\nConsulta online (PAP) não realizada. Digite *STATUS* para tentar novamente."
-            )
-        try:
-            s = SessaoWhatsapp.objects.get(telefone=telefone)
-            s.etapa = 'inicial'
-            s.dados_temp = {}
-            s.save()
-        except Exception:
-            pass
+        def _sem_bo_status() -> None:
+            if msg_erro == MSG_TODOS_ACESSOS_EM_USO:
+                WhatsAppService().enviar_mensagem_texto(telefone, obter_mensagem_fila_ocupado(telefone, 'status'))
+            else:
+                WhatsAppService().enviar_mensagem_texto(
+                    telefone,
+                    f"{msg_erro}\n\nConsulta online (PAP) não realizada. Digite *STATUS* para tentar novamente."
+                )
+            try:
+                s = SessaoWhatsapp.objects.get(telefone=telefone)
+                s.etapa = 'inicial'
+                s.dados_temp = {}
+                s.save()
+            except Exception:
+                pass
+
+        _run_django_sync(_sem_bo_status)
         return
 
     automacao = None
@@ -2325,20 +2305,23 @@ def _executar_envio_link_pagamento_background(
         return
     bo_usuario, msg_erro = obter_login_bo(telefone, None, tipo_automacao='link')
     if not bo_usuario:
-        if msg_erro == MSG_TODOS_ACESSOS_EM_USO:
-            WhatsAppService().enviar_mensagem_texto(telefone, obter_mensagem_fila_ocupado(telefone, 'link'))
-        else:
-            WhatsAppService().enviar_mensagem_texto(
-                telefone,
-                f"{msg_erro}\n\nO link não foi reenviado. Digite *LINK* para tentar novamente.",
-            )
-        try:
-            s = SessaoWhatsapp.objects.get(telefone=telefone)
-            s.etapa = 'inicial'
-            s.dados_temp = {}
-            s.save()
-        except Exception:
-            pass
+        def _sem_bo_link() -> None:
+            if msg_erro == MSG_TODOS_ACESSOS_EM_USO:
+                WhatsAppService().enviar_mensagem_texto(telefone, obter_mensagem_fila_ocupado(telefone, 'link'))
+            else:
+                WhatsAppService().enviar_mensagem_texto(
+                    telefone,
+                    f"{msg_erro}\n\nO link não foi reenviado. Digite *LINK* para tentar novamente.",
+                )
+            try:
+                s = SessaoWhatsapp.objects.get(telefone=telefone)
+                s.etapa = 'inicial'
+                s.dados_temp = {}
+                s.save()
+            except Exception:
+                pass
+
+        _run_django_sync(_sem_bo_link)
         return
 
     automacao = None

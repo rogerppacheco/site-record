@@ -6,13 +6,14 @@ Railway: serviço site-record-pap com PAP_WORKER_MODE=true
 """
 from __future__ import annotations
 
+from concurrent.futures import Future, TimeoutError as FuturesTimeoutError
 import logging
 import os
 import signal
 import threading
 import time
 from datetime import timedelta
-from typing import Optional
+from typing import Callable, Optional
 
 from django.conf import settings
 from django.core.management.base import BaseCommand
@@ -26,7 +27,6 @@ from crm_app.db_resilience import (
 from crm_app.pap_job_fila import PapJobFila, recuperar_jobs_pap_travados, reivindicar_proximo_job
 from crm_app.pap_worker_warm_session import (
     PapWarmSessionHolder,
-    ativar_holder_thread_atual,
     warm_context_enabled,
 )
 from crm_app.services.pap_job_processor import (
@@ -102,8 +102,9 @@ class Command(BaseCommand):
         ciclos_sem_job = 0
         timeouts_seguidos = 0
         warm_ativo = warm_context_enabled()
+        # A main thread NUNCA inicializa sync_playwright(); o holder isola todo
+        # o Playwright Sync em sua única OS thread dedicada persistente.
         warm_holder: Optional[PapWarmSessionHolder] = PapWarmSessionHolder() if warm_ativo else None
-        ativar_holder_thread_atual(warm_holder)
 
         def _shutdown(signum=None, frame=None):
             self.stdout.write(self.style.WARNING(f"[PAP_WORKER] Sinal {signum} — encerrando..."))
@@ -210,7 +211,6 @@ class Command(BaseCommand):
                     warm_holder.encerrar()
                 except Exception:
                     logger.exception("[PAP_WORKER] Falha ao encerrar holder quente no shutdown")
-            ativar_holder_thread_atual(None)
 
         self.stdout.write(self.style.SUCCESS("[PAP_WORKER] Encerrado."))
 
@@ -303,80 +303,81 @@ class Command(BaseCommand):
     ) -> bool:
         """
         Executa o job.
-        - Com `warm_holder` ativo (PAP_WORKER_WARM_CONTEXT_ENABLED=True): executa na
-          mesma OS thread do loop principal (afinidade Playwright Sync API) com
-          watchdog `threading.Timer` que NÃO libera `CredencialRoboPAP.em_uso` enquanto
-          o job/Chromium antigo ainda estiver vivo; a liberação só ocorre na main thread
-          APÓS `warm_holder.reciclar(...)`, ou após hard-exit + restart limpo do container.
+        - Com `warm_holder` ativo (PAP_WORKER_WARM_CONTEXT_ENABLED=True): a main
+          thread permanece 100% livre de Playwright/asyncio (executa ORM, fila,
+          persistência de status e timeout). O handler Playwright é despachado
+          para a OS thread dedicada persistente do `warm_holder` com espera
+          `Future.result(timeout=...)`. Em timeout, NÃO libera `CredencialRoboPAP.em_uso`
+          enquanto a thread dedicada estiver ativa: aguarda o grace period (30s)
+          e só libera após `warm_holder.reciclar(...)` na thread dedicada, ou força
+          `os._exit(1)` se a thread ficar zumbi.
         - Sem `warm_holder` (cold-start): executa em thread dedicada com `join(timeout)`.
         Retorna True se o job estourou o timeout.
         """
         if warm_holder is not None and warm_context_enabled():
-            estourou = threading.Event()
-            main_concluiu = threading.Event()
-            hard_exit_lock = threading.Lock()
-            hard_exit_ref: list[Optional[threading.Timer]] = [None]
             grace_seg = float(
                 getattr(settings, "PAP_WORKER_WATCHDOG_HARD_EXIT_SECONDS", 30.0)
             )
             min_timer = float(
                 getattr(settings, "PAP_WORKER_MIN_WATCHDOG_SECONDS", 30.0)
             )
+            exec_timeout = max(min_timer, float(timeout_seg))
+            fut_ref: list[Optional[Future]] = [None]
 
-            def _executar_hard_exit() -> None:
-                if main_concluiu.is_set():
-                    return
-                logger.critical(
-                    "[PAP_WORKER] Main thread do job %s ainda bloqueada %.1fs após watchdog — "
-                    "forçando saída do processo para encerrar Chromium zumbi.",
-                    job.id,
-                    grace_seg,
-                )
-                self._forcar_saida_zumbi(1)
+            def _executar_na_thread_dedicada(fn: Callable[[], None]) -> None:
+                fut = warm_holder.submeter(fn)
+                fut_ref[0] = fut
+                fut.result(timeout=exec_timeout)
 
-            def _watchdog() -> None:
-                if main_concluiu.is_set():
-                    return
-                estourou.set()
+            try:
+                processar_job(job, handler_executor=_executar_na_thread_dedicada)
+                return False
+            except FuturesTimeoutError:
                 logger.error(
-                    "[PAP_WORKER] Watchdog disparado para job %s após %ss (modo warm) — "
+                    "[PAP_WORKER] Timeout do job %s após %ss na thread dedicada warm — "
                     "aguardando encerramento do Chromium antes de liberar credencial.",
                     job.id,
                     timeout_seg,
                 )
-                # NÃO libera CredencialRoboPAP.em_uso enquanto o Chromium antigo estiver vivo!
+                # NÃO libera CredencialRoboPAP.em_uso enquanto a thread dedicada estiver ativa!
                 self._tratar_timeout_job(job, timeout_seg, liberar_credencial=False)
-                if grace_seg > 0 and not main_concluiu.is_set():
-                    with hard_exit_lock:
-                        if not main_concluiu.is_set():
-                            t_exit = threading.Timer(grace_seg, _executar_hard_exit)
-                            t_exit.daemon = True
-                            hard_exit_ref[0] = t_exit
-                            t_exit.start()
 
-            timer = threading.Timer(max(min_timer, float(timeout_seg)), _watchdog)
-            timer.daemon = True
-            timer.start()
-            try:
-                processar_job(job)
-            except Exception as exc:
-                logger.exception("[PAP_WORKER] Exceção no job %s (modo warm): %s", job.id, exc)
-            finally:
-                main_concluiu.set()
-                timer.cancel()
-                with hard_exit_lock:
-                    if hard_exit_ref[0] is not None:
-                        hard_exit_ref[0].cancel()
+                fut = fut_ref[0]
+                zumbi = False
+                if fut is not None and not fut.done():
+                    try:
+                        fut.result(timeout=max(0.0, grace_seg))
+                    except FuturesTimeoutError:
+                        zumbi = True
+                    except Exception:
+                        # Exceção no handler após timeout indica que a thread dedicada já voltou.
+                        pass
 
-            if estourou.is_set():
-                # 1º fecha/recicla o Chromium na main thread; só depois libera em_uso=False.
+                if zumbi:
+                    logger.critical(
+                        "[PAP_WORKER] Thread dedicada do job %s ainda bloqueada %.1fs após timeout — "
+                        "forçando saída do processo para encerrar Chromium zumbi.",
+                        job.id,
+                        grace_seg,
+                    )
+                    self._forcar_saida_zumbi(1)
+                    return True
+
+                # 1º fecha/recicla o Chromium na thread dedicada; só depois libera em_uso=False.
                 try:
                     warm_holder.reciclar(motivo="timeout_watchdog", salvar_antes=False)
                 except Exception:
-                    logger.exception("[PAP_WORKER] Falha ao reciclar holder após timeout do job %s", job.id)
+                    logger.exception(
+                        "[PAP_WORKER] Falha ao reciclar holder após timeout do job %s",
+                        job.id,
+                    )
                 self._liberar_locks_timeout_job(job)
                 return True
-            return False
+            except Exception as exc:
+                logger.exception(
+                    "[PAP_WORKER] Exceção no job %s (modo warm): %s", job.id, exc
+                )
+                return False
 
         # Fallback cold-start (PAP_WORKER_WARM_CONTEXT_ENABLED=False)
         resultado: dict = {"done": False, "exc": None}
