@@ -198,7 +198,7 @@ def pode_tratar_contrato(contrato: ContratoM10) -> bool:
     return bool(cpf)
 
 
-def _recalcular_totais_safra(safra_str: str) -> None:
+def _recalcular_totais_safra(safra_str: str, *, persistir: bool = True) -> dict[str, int]:
     """Recalcula totais da SafraM10 (instalados, ativos, elegíveis, valor bônus).
 
     Mesma regra de ``_recalcular_totais_safra_m10`` nas views: elegível =
@@ -208,7 +208,12 @@ def _recalcular_totais_safra(safra_str: str) -> None:
     try:
         data_inicio, data_fim = mes_range(safra_str)
     except ValueError:
-        return
+        return {
+            'total_instalados': 0,
+            'total_ativos': 0,
+            'total_elegivel_bonus': 0,
+            'valor_bonus_total': 0,
+        }
 
     total_instalados = ContratoM10.objects.filter(
         data_instalacao__gte=data_inicio,
@@ -245,12 +250,15 @@ def _recalcular_totais_safra(safra_str: str) -> None:
         ):
             elegiveis += 1
 
-    SafraM10.objects.filter(mes_referencia=data_inicio).update(
-        total_instalados=total_instalados,
-        total_ativos=total_ativos,
-        total_elegivel_bonus=elegiveis,
-        valor_bonus_total=elegiveis * VALOR_BONUS_M10,
-    )
+    totais = {
+        'total_instalados': total_instalados,
+        'total_ativos': total_ativos,
+        'total_elegivel_bonus': elegiveis,
+        'valor_bonus_total': elegiveis * VALOR_BONUS_M10,
+    }
+    if persistir:
+        SafraM10.objects.filter(mes_referencia=data_inicio).update(**totais)
+    return totais
 
 
 def _contrato_elegivel_dinamico(contrato: ContratoM10) -> bool:
@@ -701,7 +709,7 @@ def _q_fatura1_em_aberto(hoje: date, numero: int = 1) -> Q:
     """Fatura em aberto ainda no prazo (não paga e vencimento >= hoje)."""
     return (
         Q(faturas__numero_fatura=numero)
-        & Q(faturas__status__in=['NAO_PAGO', 'AGUARDANDO', 'OUTROS'])
+        & Q(faturas__status__in=['NAO_PAGO', 'AGUARDANDO'])
         & Q(faturas__data_vencimento__gte=hoje)
     )
 
@@ -1288,31 +1296,22 @@ def dashboard_qualidade(
     if fila:
         queryset = _aplicar_filtro_fila(queryset, fila, numero_fatura)
 
-    contratos_list = list(queryset)
-    for c in contratos_list:
-        if c.total_faturas == 0 and c.status_fatura_fpd and str(c.status_fatura_fpd).lower().startswith('paga'):
-            c.total_faturas = 1
-            c.faturas_pagas = 1
-
-    ids_contratos = [c.id for c in contratos_list]
-    faturas_qs = FaturaM10.objects.filter(contrato_id__in=ids_contratos).order_by(
-        'contrato_id', 'numero_fatura'
-    )
-    faturas_por_contrato: dict[int, list[FaturaM10]] = {}
-    faturas1_map: dict[int, FaturaM10] = {}
-    for f in faturas_qs:
-        faturas_por_contrato.setdefault(f.contrato_id, []).append(f)
-        if f.numero_fatura == numero_fatura:
-            faturas1_map[f.contrato_id] = f
-
-    total = len(contratos_list)
-    ativos = sum(1 for c in contratos_list if c.status_contrato == 'ATIVO')
-    elegiveis = sum(1 for c in contratos_list if _contrato_elegivel_dinamico(c))
+    total = queryset.count()
+    ativos = queryset.filter(status_contrato='ATIVO').count()
+    elegiveis = queryset.filter(
+        status_contrato='ATIVO',
+        teve_downgrade=False,
+    ).filter(
+        Q(total_faturas__gt=0, faturas_pagas=F('total_faturas'))
+        | Q(total_faturas=0, status_fatura_fpd__istartswith='paga')
+    ).count()
     valor_total = elegiveis * VALOR_BONUS_M10 if ver_bonus else 0
 
     if lente_norm == LENTE_VENCIMENTO:
-        f1_ids = [faturas1_map[c.id].id for c in contratos_list if c.id in faturas1_map]
-        f1_qs = FaturaM10.objects.filter(id__in=f1_ids) if f1_ids else FaturaM10.objects.none()
+        f1_qs = FaturaM10.objects.filter(
+            contrato_id__in=queryset.values('id'),
+            numero_fatura=numero_fatura,
+        )
         total_f1 = f1_qs.count()
         pagas_f1 = f1_qs.filter(status__in=STATUS_FATURA_FECHADA).count()
         abertas_f1 = total_f1 - pagas_f1
@@ -1361,7 +1360,21 @@ def dashboard_qualidade(
         total_pages = (total + page_size - 1) // page_size if total else 0
 
     contratos_data: list[dict[str, Any]] = []
-    pagina_contratos = contratos_list[start:end]
+    pagina_contratos = list(queryset[start:end])
+    for c in pagina_contratos:
+        if c.total_faturas == 0 and c.status_fatura_fpd and str(c.status_fatura_fpd).lower().startswith('paga'):
+            c.total_faturas = 1
+            c.faturas_pagas = 1
+    ids_contratos = [c.id for c in pagina_contratos]
+    faturas_qs = FaturaM10.objects.filter(contrato_id__in=ids_contratos).order_by(
+        'contrato_id', 'numero_fatura'
+    )
+    faturas_por_contrato: dict[int, list[FaturaM10]] = {}
+    faturas1_map: dict[int, FaturaM10] = {}
+    for f in faturas_qs:
+        faturas_por_contrato.setdefault(f.contrato_id, []).append(f)
+        if f.numero_fatura == numero_fatura:
+            faturas1_map[f.contrato_id] = f
     if exportar:
         resumo_contatos = {}
         mapa_imp = _mapa_importacao_por_contrato(
@@ -1987,10 +2000,8 @@ def dashboard_fpd_estilo_nio(
         elif sit == 'ABERTA':
             esta_aberta = True
         else:
-            if (row.get('nr_dias_atraso') or 0) <= 0 and not (row.get('faixa') or '').strip():
-                bucket['fatura_paga'] += 1
-            else:
-                esta_aberta = True
+            # Situação vazia não prova pagamento, mesmo com atraso <= 0.
+            esta_aberta = True
 
         if not esta_aberta:
             continue
@@ -2119,8 +2130,7 @@ def _classificar_pago_aberto_fpd(
         return False, True
     if sit == 'ABERTA':
         return True, False
-    if (nr_dias_atraso or 0) <= 0 and not (faixa_planilha or '').strip():
-        return False, True
+    # Sem situação explícita, atraso <= 0 não classifica como paga.
     return True, False
 
 
@@ -2918,28 +2928,39 @@ def resolver_contexto_cobranca_por_telefone(
     if not digitos_set:
         return None
     limite = timezone.now() - relativedelta(days=max(1, int(dias)))
-    hist = (
-        HistoricoEnvioQualidade.objects.filter(
-            canal='WHATSAPP',
-            sucesso=True,
-            criado_em__gte=limite,
-            fatura_id__isnull=False,
-        )
-        .select_related('fatura', 'contrato')
-        .order_by('-criado_em')[:60]
+    from django.db import connection
+
+    base = HistoricoEnvioQualidade.objects.filter(
+        canal='WHATSAPP',
+        sucesso=True,
+        criado_em__gte=limite,
+        fatura_id__isnull=False,
     )
-    for h in hist:
-        dest = re.sub(r'\D', '', str(h.destinatario or ''))
-        if not dest:
-            continue
-        if dest in digitos_set or any(
-            dest.endswith(d[-11:]) for d in digitos_set if len(d) >= 11
-        ):
-            return {
-                'contrato': h.contrato,
-                'fatura': h.fatura,
-                'historico_envio': h,
-            }
+    if connection.vendor == 'postgresql':
+        base = base.annotate(dest_digits=_StripNonDigits('destinatario')).filter(
+            dest_digits__in=list(digitos_set)
+        )
+    else:
+        filtro_dest = Q()
+        for digito in digitos_set:
+            sufixo = digito[-11:] if len(digito) >= 11 else digito
+            filtro_dest |= Q(destinatario=digito) | Q(destinatario__endswith=sufixo)
+        base = base.filter(filtro_dest)
+    historico = (
+        base.select_related('fatura', 'contrato').order_by('-criado_em').first()
+    )
+    if historico is None:
+        return None
+    dest = re.sub(r'\D', '', str(historico.destinatario or ''))
+    if dest and (
+        dest in digitos_set
+        or any(dest.endswith(d[-11:]) for d in digitos_set if len(d) >= 11)
+    ):
+        return {
+            'contrato': historico.contrato,
+            'fatura': historico.fatura,
+            'historico_envio': historico,
+        }
     return None
 
 
@@ -4614,8 +4635,9 @@ def _normalizar_fila_envio_atrasados(fila: str) -> str:
 def _queryset_universo_tratamento(
     lente: str,
     mes: str,
+    indicador: str = 'FPD',
 ) -> QuerySet[ContratoM10]:
-    """Mesmo universo da aba Tratamento (planilha FPD MATCHED / safra instalação)."""
+    """Mesmo universo da aba Tratamento (planilha MATCHED / safra instalação)."""
     lente_norm = (lente or LENTE_VENCIMENTO).strip().lower()
     data_inicio, data_fim = mes_range(mes)
     if lente_norm == LENTE_INSTALACAO:
@@ -4624,9 +4646,10 @@ def _queryset_universo_tratamento(
             data_instalacao__lt=data_fim,
         )
     else:
+        ind = normalizar_indicador_tratamento(indicador)
         contrato_ids = (
             ImportacaoFPD.objects.filter(
-                indicador='FPD',
+                indicador=ind,
                 dt_venc_orig__gte=data_inicio,
                 dt_venc_orig__lt=data_fim,
                 match_status='MATCHED',
@@ -4641,13 +4664,13 @@ def _queryset_universo_tratamento(
     return queryset
 
 
-def _fatura1_aberta(contrato: ContratoM10) -> Optional[FaturaM10]:
+def _fatura1_aberta(contrato: ContratoM10, numero: int = 1) -> Optional[FaturaM10]:
     fatura = next(
-        (f for f in contrato.faturas.all() if f.numero_fatura == 1),
+        (f for f in contrato.faturas.all() if f.numero_fatura == numero),
         None,
     )
     if fatura is None:
-        fatura = FaturaM10.objects.filter(contrato=contrato, numero_fatura=1).first()
+        fatura = FaturaM10.objects.filter(contrato=contrato, numero_fatura=numero).first()
     if fatura is None or _fatura_esta_fechada(fatura.status):
         return None
     return fatura
@@ -4658,19 +4681,22 @@ def preview_envio_atrasados(
     lente: str,
     mes: str,
     fila: str = FILA_ATRASADOS,
+    indicador: str = 'FPD',
 ) -> dict[str, Any]:
     """Conta atrasados do mês que o botão da aba Tratamento vai disparar."""
     fila_eff = _normalizar_fila_envio_atrasados(fila)
+    numero = numero_fatura_tratamento(indicador)
     qs = _aplicar_filtro_fila(
-        _queryset_universo_tratamento(lente, mes),
+        _queryset_universo_tratamento(lente, mes, indicador),
         fila_eff,
+        numero,
     ).select_related('venda').prefetch_related('faturas')
     total = 0
     a_enviar = 0
     ja_hoje = 0
     bloqueados = 0
     for contrato in qs:
-        fatura = _fatura1_aberta(contrato)
+        fatura = _fatura1_aberta(contrato, numero)
         if fatura is None:
             continue
         total += 1
@@ -4704,6 +4730,7 @@ def enviar_cobranca_atrasados_lote(
     fila: str = FILA_ATRASADOS,
     forcar: bool = False,
     dry_run: bool = False,
+    indicador: str = 'FPD',
 ) -> dict[str, Any]:
     """Envia nio_fatura_reducao_sinal_v1 aos atrasados do mês (aba Tratamento).
 
@@ -4712,9 +4739,11 @@ def enviar_cobranca_atrasados_lote(
     operacional de FPD.
     """
     fila_eff = _normalizar_fila_envio_atrasados(fila)
+    numero = numero_fatura_tratamento(indicador)
     qs = _aplicar_filtro_fila(
-        _queryset_universo_tratamento(lente, mes),
+        _queryset_universo_tratamento(lente, mes, indicador),
         fila_eff,
+        numero,
     ).select_related('venda').prefetch_related('faturas').order_by('id')
 
     enviados = 0
@@ -4724,7 +4753,7 @@ def enviar_cobranca_atrasados_lote(
     detalhes: list[dict[str, Any]] = []
 
     for contrato in qs:
-        fatura = _fatura1_aberta(contrato)
+        fatura = _fatura1_aberta(contrato, numero)
         if fatura is None:
             pulados += 1
             continue

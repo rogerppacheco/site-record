@@ -19,7 +19,6 @@ from .models import Venda, ContratoM10, SafraM10, ImportacaoFPD
 # SINAL 1: QUANDO VENDA É SALVA → CRIA CONTRATO M-10 AUTOMATICAMENTE
 # ============================================================================
 
-@receiver(post_save, sender=Venda)
 def criar_contrato_m10_automatico(sender, instance, created, **kwargs):
     """
     Quando uma Venda é criada ou atualizada com:
@@ -227,9 +226,21 @@ def validar_venda_antes_de_salvar(sender, instance, **kwargs):
     
     # Se mudou para inativo e tem ContratoM10, marca como cancelado
     if instance.pk:  # Se é atualização
-        venda_antiga = Venda.objects.get(pk=instance.pk)
-        if venda_antiga.ativo and not instance.ativo:
-            # Venda ficou inativa - marcar ContratoM10 como cancelado
+        venda_antiga = (
+            Venda.objects.select_related('status_esteira').filter(pk=instance.pk).first()
+        )
+        if venda_antiga is None:
+            return
+        status_antigo = ''
+        if venda_antiga.status_esteira_id:
+            status_antigo = (venda_antiga.status_esteira.nome or '').strip().upper()
+        status_novo = ''
+        if instance.status_esteira_id:
+            status_novo = (instance.status_esteira.nome or '').strip().upper()
+        cancelou = (venda_antiga.ativo and not instance.ativo) or (
+            status_antigo == 'INSTALADA' and status_novo == 'CANCELADA'
+        )
+        if cancelou:
             ContratoM10.objects.filter(
                 venda=instance,
                 status_contrato='ATIVO'

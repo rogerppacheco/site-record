@@ -470,7 +470,7 @@ def _registrar_jobs(scheduler):
     )
     scheduler.add_job(
         _wrap_scheduler_job(sync_status_esteira_pap_automatico),
-        trigger=CronTrigger.from_crontab('0 22 * * *'),
+        trigger=CronTrigger.from_crontab('0 22 * * *', timezone=tz_match),
         id='sync_status_esteira_pap_noturno',
         name='Sync esteira PAP — início 22:00 (America/Sao_Paulo)',
         replace_existing=True,
@@ -478,7 +478,7 @@ def _registrar_jobs(scheduler):
     )
     scheduler.add_job(
         _wrap_scheduler_job(preaquecer_cache_folha_comissionamento),
-        trigger=CronTrigger.from_crontab('0 6 * * *'),
+        trigger=CronTrigger.from_crontab('0 6 * * *', timezone=tz_match),
         id='preaquecer_cache_folha',
         name='Pré-aquecer cache folha comissionamento (06:00)',
         replace_existing=True,
@@ -486,7 +486,7 @@ def _registrar_jobs(scheduler):
     )
     scheduler.add_job(
         _wrap_scheduler_job(preaquecer_cache_folha_comissionamento),
-        trigger=CronTrigger.from_crontab('0 12 * * *'),
+        trigger=CronTrigger.from_crontab('0 12 * * *', timezone=tz_match),
         id='preaquecer_cache_folha_meiodia',
         name='Pré-aquecer cache folha comissionamento (12:00)',
         replace_existing=True,

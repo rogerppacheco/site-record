@@ -74,7 +74,7 @@ def classificar_envio(
     tipo = (tipo_envio or "").strip().upper()
     nome = (template_name or "").strip().lower()
     if tipo == TIPO_TEMPLATE or nome:
-        if "marketing" in nome or nome.startswith("mkt_"):
+        if "marketing" in nome or nome.startswith("mkt_") or nome.startswith("mailing_"):
             return CATEGORIA_MARKETING
         if "auth" in nome or "otp" in nome:
             return CATEGORIA_AUTHENTICATION

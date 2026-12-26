@@ -3770,7 +3770,7 @@ class HistoricoEnvioQualidade(models.Model):
         default='',
         help_text='Nome do template Meta quando canal WhatsApp usa template',
     )
-    destinatario = models.CharField(max_length=255)
+    destinatario = models.CharField(max_length=255, db_index=True)
     mensagem = models.TextField(blank=True, default='')
     enviado_por = models.ForeignKey(
         settings.AUTH_USER_MODEL,
