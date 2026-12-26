@@ -756,18 +756,29 @@ class QualidadeGestaoEnviosView(APIView):
             return Response({'error': str(e)}, status=500)
 
     def post(self, request):
-        bloqueio = _exige_acesso(request.user)
-        if bloqueio:
-            return bloqueio
-            
+        from crm_app.models import WhatsAppIntegracaoConfig
+        from crm_app.services.whatsapp_config_service import update_whatsapp_config
+        from crm_app.views_whatsapp_admin import _usuario_pode_gerenciar_whatsapp
+
+        if not _usuario_pode_gerenciar_whatsapp(request.user):
+            return Response(
+                {'error': 'Sem permissão para alterar envios a clientes'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
         acao = request.data.get('acao')
         if acao == 'toggle_envios_cliente_ativos':
             try:
-                from crm_app.models import WhatsAppIntegracaoConfig
-                cfg = WhatsAppIntegracaoConfig.load()
-                cfg.envios_cliente_ativos = not cfg.envios_cliente_ativos
-                cfg.save()
+                atual = WhatsAppIntegracaoConfig.objects.filter(pk=1).values_list(
+                    'envios_cliente_ativos', flat=True
+                ).first()
+                cfg = update_whatsapp_config(
+                    user=request.user,
+                    envios_cliente_ativos=not bool(atual),
+                )
                 return Response({'status': 'ok', 'envios_cliente_ativos': cfg.envios_cliente_ativos})
+            except ValueError as e:
+                return Response({'error': str(e)}, status=400)
             except Exception as e:
                 return Response({'error': str(e)}, status=500)
                 

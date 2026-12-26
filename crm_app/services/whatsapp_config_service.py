@@ -14,6 +14,7 @@ _PROVIDERS_VALIDOS = frozenset(
         WhatsAppIntegracaoConfig.PROVIDER_EVOLUTION,
         WhatsAppIntegracaoConfig.PROVIDER_WHATSATENDE,
         WhatsAppIntegracaoConfig.PROVIDER_HYBRID,
+        WhatsAppIntegracaoConfig.PROVIDER_META,
     }
 )
 
@@ -316,10 +317,13 @@ def update_whatsapp_config(
 
     if envios_cliente_ativos is not None:
         ativo = _bool_request(envios_cliente_ativos)
-        if ativo and not _credenciais_whatsatende_cliente_ok():
+        if ativo and not (
+            _credenciais_whatsatende_cliente_ok() or credenciais_meta_cloud_ok()
+        ):
             raise ValueError(
-                "Não é possível liberar envios a clientes sem o número Meta "
-                "(WHATSATENDE_TOKEN_B / WHATSATENDE_WHATSAPP_ID_B) no servidor."
+                "Não é possível liberar envios a clientes sem WhatsAtende B "
+                "(WHATSATENDE_TOKEN_B / WHATSATENDE_WHATSAPP_ID_B) nem Meta Cloud "
+                "(META_CLOUD_ACCESS_TOKEN / META_CLOUD_PHONE_NUMBER_ID) no servidor."
             )
         cfg.envios_cliente_ativos = ativo
         fields.append("envios_cliente_ativos")
@@ -327,7 +331,9 @@ def update_whatsapp_config(
             ativo
             and cfg.provider == WhatsAppIntegracaoConfig.PROVIDER_ZAPI
             and _credenciais_zapi_ok()
-            and _credenciais_whatsatende_cliente_ok()
+            and (
+                _credenciais_whatsatende_cliente_ok() or credenciais_meta_cloud_ok()
+            )
         ):
             cfg.provider = WhatsAppIntegracaoConfig.PROVIDER_HYBRID
             if "provider" not in fields:

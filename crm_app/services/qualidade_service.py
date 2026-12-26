@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import logging
 import re
+import html
 import time
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, timedelta
+from datetime import time as dt_time
 from typing import Any, Optional
 
 from dateutil.relativedelta import relativedelta
@@ -2827,7 +2829,7 @@ def montar_mensagem_cobranca_roteiro1(
         f'Você ainda pode realizar contato pelos canais de comunicação oficiais da Nio:\n'
         f'SAC:0800 001 1000\n'
         f'WhatsApp: 21-3605-1000\n\n'
-        f'Obrigado e tenha um {saudacao}!'
+        f'Obrigado e tenha {"um bom dia" if saudacao == "bom dia" else "uma boa tarde"}!'
     )
 
 
@@ -3459,7 +3461,10 @@ def enviar_cobranca_email(
             from_email=from_email,
             to=[destino],
         )
-        msg.attach_alternative(f'<pre style="font-family:sans-serif">{mensagem}</pre>', 'text/html')
+        msg.attach_alternative(
+            f'<pre style="font-family:sans-serif">{html.escape(mensagem)}</pre>',
+            'text/html',
+        )
         msg.send(fail_silently=False)
         ok = True
         erro = None
@@ -4102,7 +4107,7 @@ def intervalo_dia_local(dia: Optional[date] = None) -> tuple[datetime, datetime]
 
     alvo = dia or timezone.localdate()
     tz = ZoneInfo('America/Sao_Paulo')
-    inicio = datetime.combine(alvo, time.min, tzinfo=tz)
+    inicio = datetime.combine(alvo, dt_time.min, tzinfo=tz)
     return inicio, inicio + timedelta(days=1)
 
 

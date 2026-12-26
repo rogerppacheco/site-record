@@ -23,6 +23,54 @@ def _setting(name: str, default: str = "") -> str:
     return str(val or default).strip()
 
 
+def _componentes_template(
+    template_params: Optional[Any],
+    params_list: List[str],
+) -> List[Dict[str, Any]]:
+    """Monta body e, se vierem em template_params, header/button. Body simples permanece igual."""
+    components: List[Dict[str, Any]] = []
+    if isinstance(template_params, dict):
+        header = template_params.get("header")
+        if isinstance(header, list) and header:
+            components.append({"type": "header", "parameters": header})
+        elif isinstance(header, str) and header.strip():
+            components.append({
+                "type": "header",
+                "parameters": [{"type": "text", "text": header}],
+            })
+        elif isinstance(header, dict):
+            if header.get("type") == "header":
+                components.append(header)
+            elif header.get("parameters"):
+                components.append({"type": "header", "parameters": header["parameters"]})
+    if params_list:
+        components.append({
+            "type": "body",
+            "parameters": [
+                {"type": "text", "text": p if str(p).strip() else "-"}
+                for p in params_list
+            ],
+        })
+    if isinstance(template_params, dict):
+        botoes = template_params.get("button") or template_params.get("buttons") or []
+        if isinstance(botoes, list):
+            for indice, botao in enumerate(botoes):
+                if not isinstance(botao, dict):
+                    continue
+                if botao.get("type") == "button":
+                    components.append(botao)
+                    continue
+                components.append({
+                    "type": "button",
+                    "sub_type": botao.get("sub_type") or "url",
+                    "index": str(botao.get("index", indice)),
+                    "parameters": botao.get("parameters") or [
+                        {"type": "text", "text": str(botao.get("text") or "-")}
+                    ],
+                })
+    return components
+
+
 class MetaCloudProvider(WhatsAppProvider):
     """
     POST /{PHONE_NUMBER_ID}/messages na Graph API.
@@ -148,16 +196,9 @@ class MetaCloudProvider(WhatsAppProvider):
             "name": template_name,
             "language": {"code": language_code or "pt_BR"},
         }
-        if params_list:
-            template["components"] = [
-                {
-                    "type": "body",
-                    "parameters": [
-                        {"type": "text", "text": p if str(p).strip() else "-"}
-                        for p in params_list
-                    ],
-                }
-            ]
+        components = _componentes_template(template_params, params_list)
+        if components:
+            template["components"] = components
         payload = {
             "messaging_product": "whatsapp",
             "to": self._destino(telefone),

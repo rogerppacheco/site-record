@@ -283,6 +283,8 @@ CLOUDFLARE_R2_PUBLIC_URL = config('CLOUDFLARE_R2_PUBLIC_URL', default='')
 R2_FOLDER_ROOT = config('R2_FOLDER_ROOT', default='CDOI_Record_Vertical')
 
 # --- WHATSAPP: Z-API (legado), Evolution API ou WhatsAtende ---
+# O env pode continuar em zapi enquanto o registro no banco estiver em hybrid.
+# O provedor efetivo de runtime é o do banco (WhatsAppIntegracaoConfig).
 WHATSAPP_PROVIDER = config('WHATSAPP_PROVIDER', default='zapi').strip().lower()
 ZAPI_INSTANCE_ID = config('ZAPI_INSTANCE_ID', default='')
 ZAPI_TOKEN = config('ZAPI_TOKEN', default='')
@@ -311,7 +313,7 @@ WHATSATENDE_WEBHOOK_TOKEN = config('WHATSATENDE_WEBHOOK_TOKEN', default='')
 # Templates Meta Nio (confirmação/instalação/cobrança). Default: ativo se Cloud API (WA/hybrid)
 _use_nio_tpl = config('WHATSAPP_USE_NIO_TEMPLATES', default='')
 if str(_use_nio_tpl).strip() == '':
-    WHATSAPP_USE_NIO_TEMPLATES = WHATSAPP_PROVIDER in ('whatsatende', 'hybrid')
+    WHATSAPP_USE_NIO_TEMPLATES = WHATSAPP_PROVIDER in ('whatsatende', 'hybrid', 'meta')
 else:
     WHATSAPP_USE_NIO_TEMPLATES = config('WHATSAPP_USE_NIO_TEMPLATES', default=False, cast=bool)
 # Cobrança Nio (job 09:00): 0 = envia todos os elegíveis do dia (D−5 / D+5 / recorrente).
