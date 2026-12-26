@@ -176,6 +176,65 @@ def _resolver_recaptcha_nio(page) -> bool:
         return False
 
 
+def buscar_fatura_nio_por_cpf(
+    cpf,
+    incluir_pdf: bool = True,
+    mes_referencia: Optional[str] = None,
+    numero_contrato: Optional[str] = None,
+    usar_plano_b: bool = True,
+) -> Optional[dict]:
+    """Busca uma fatura Nio pelo CPF no fluxo de segunda via (Plano A).
+
+    A função foi removida em 7f48edf, mas os comandos de busca ainda a importam.
+    O scraper Nio Negocia (Plano B) também foi removido nesse commit e não é
+    reexecutado aqui. ``numero_contrato`` e ``usar_plano_b`` ficam na assinatura
+    para os chamadores antigos.
+    """
+    del numero_contrato
+    if not HAS_PLAYWRIGHT:
+        return None
+
+    cpf_limpo = re.sub(r"\D", "", cpf or "")
+    if not cpf_limpo:
+        return None
+
+    try:
+        resultado = _buscar_fatura_playwright(cpf_limpo)
+    except Exception as exc:
+        print(f"[BUSCA FATURA] Plano A falhou: {exc}")
+        resultado = None
+
+    if incluir_pdf and resultado and not resultado.get("pdf_url") and not resultado.get("pdf_path"):
+        try:
+            pdf_info = _baixar_pdf_como_humano(
+                cpf_limpo,
+                mes_referencia,
+                resultado.get("data_vencimento"),
+            )
+        except Exception as exc:
+            print(f"[BUSCA FATURA] PDF do Plano A falhou: {exc}")
+            pdf_info = None
+        if pdf_info:
+            if isinstance(pdf_info, dict):
+                resultado["pdf_path"] = pdf_info.get("local_path")
+                resultado["pdf_url"] = pdf_info.get("onedrive_url") or pdf_info.get("local_path")
+            else:
+                resultado["pdf_path"] = pdf_info
+
+    if resultado and resultado.get("sem_dividas"):
+        resultado["metodo_usado"] = "segunda_via"
+        return resultado
+    if resultado and (
+        resultado.get("valor") or resultado.get("codigo_pix") or resultado.get("codigo_barras")
+    ):
+        resultado["metodo_usado"] = "segunda_via"
+        return resultado
+
+    if usar_plano_b:
+        print("[BUSCA FATURA] Plano B indisponível: scraper Nio Negocia não está no código atual")
+    return None
+
+
 def buscar_todas_faturas_nio_por_cpf(cpf, incluir_pdf=True):
     """
     Busca TODAS as faturas disponíveis no Nio para um CPF (para matching por vencimento)
