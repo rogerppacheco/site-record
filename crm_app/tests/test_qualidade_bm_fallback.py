@@ -118,7 +118,11 @@ class TestHistoricoEOverride(SimpleTestCase):
             return_value=(False, {"status": "error", "message": "falhou"}, "template"),
         ), patch.object(
             qs, "_registrar_historico_envio", return_value=False
-        ), patch.object(qs, "atualizar_contato") as atualizar:
+        ), patch.object(qs, "atualizar_contato") as atualizar, patch.object(
+            qs, "reservar_envio_fatura_dia", return_value=(True, "")
+        ), patch.object(qs, "tentativa_destinatario_template_hoje", return_value=False), patch.object(
+            qs, "concluir_trava_envio"
+        ):
             sel.return_value.get.return_value = contrato
             result = qs.enviar_cobranca_whatsapp(1, 9, None, telefone_override="11988887777")
         self.assertFalse(result["ok"])
@@ -151,7 +155,11 @@ class TestHistoricoEOverride(SimpleTestCase):
             return_value=(False, {"status": "error", "message": "falhou"}, "template"),
         ), patch.object(
             qs, "_registrar_historico_envio", return_value=True
-        ), patch.object(qs, "atualizar_contato") as atualizar:
+        ), patch.object(qs, "atualizar_contato") as atualizar, patch.object(
+            qs, "reservar_envio_fatura_dia", return_value=(True, "")
+        ), patch.object(qs, "tentativa_destinatario_template_hoje", return_value=False), patch.object(
+            qs, "concluir_trava_envio"
+        ):
             sel.return_value.get.return_value = contrato
             result = qs.enviar_cobranca_whatsapp(1, 9, None, telefone_override="11988887777")
         self.assertFalse(result["ok"])

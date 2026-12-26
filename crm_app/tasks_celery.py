@@ -30,6 +30,32 @@ def processar_job_pap_celery(self, job_id):
         logger.exception(f"Erro ao processar Job PAP {job_id}")
         self.retry(exc=exc, countdown=60)  # Tenta novamente em 60s
 
+@shared_task(bind=True, max_retries=0)
+def enviar_atrasados_qualidade_task(self, lente, mes, user_id, fila, forcar=False):
+    """Lote idempotente de cobrança de atrasados. Um lock impede dois lotes iguais."""
+    from django.core.cache import cache
+    from django.contrib.auth import get_user_model
+    from crm_app.services.qualidade_service import enviar_cobranca_atrasados_lote
+
+    chave = f"qualidade-atrasados:{mes}:{fila}:{lente}"
+    if not cache.add(chave, "1", timeout=60 * 30):
+        logger.warning("[Qualidade] Lote já em execução mes=%s fila=%s", mes, fila)
+        return {"ok": True, "iniciado": False, "motivo": "lote_em_execucao"}
+    try:
+        usuario = None
+        if user_id:
+            usuario = get_user_model().objects.filter(pk=user_id).first()
+        return enviar_cobranca_atrasados_lote(
+            lente=lente,
+            mes=mes,
+            user=usuario,
+            fila=fila,
+            forcar=bool(forcar),
+        )
+    finally:
+        cache.delete(chave)
+
+
 @shared_task(bind=True, max_retries=1)
 def run_legacy_scheduler_job(self, job_func_name):
     from crm_app import scheduler

@@ -319,6 +319,11 @@ else:
 COBRANCA_NIO_LIMITE_JOB = config('COBRANCA_NIO_LIMITE_JOB', default=0, cast=int)
 # Pausa entre disparos (ms) para não saturar a Cloud API / WhatsAtende.
 COBRANCA_NIO_PAUSA_MS = config('COBRANCA_NIO_PAUSA_MS', default=300, cast=int)
+# Dedup extra por telefone+template+dia. Default False: o mesmo cliente pode ter
+# mais de uma fatura no mesmo dia, e a trava obrigatória já é (fatura, dia local).
+COBRANCA_DEDUP_DEST_TEMPLATE_DIA = config(
+    'COBRANCA_DEDUP_DEST_TEMPLATE_DIA', default=False, cast=bool
+)
 # Match noturno Nio (22h–7h): contratos por lote a cada 20 min.
 # ~3,7 mil contratos ativos; 120/lote × 27 ciclos ≈ 3,2 mil/noite (1ª passagem em ~2 noites).
 MATCH_NIO_LOTE = config('MATCH_NIO_LOTE', default=120, cast=int)

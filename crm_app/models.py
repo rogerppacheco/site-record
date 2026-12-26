@@ -3817,6 +3817,55 @@ class HistoricoEnvioQualidade(models.Model):
         return f"{self.canal} → {self.destinatario} ({self.criado_em:%d/%m/%Y %H:%M})"
 
 
+class QualidadeEnvioTravaDia(models.Model):
+    """Reserva atômica de cobrança WhatsApp por fatura e dia local (America/Sao_Paulo)."""
+
+    STATUS_RESERVADO = 'RESERVADO'
+    STATUS_ENVIADO = 'ENVIADO'
+    STATUS_FALHOU = 'FALHOU'
+    STATUS_CHOICES = [
+        (STATUS_RESERVADO, 'Reservado'),
+        (STATUS_ENVIADO, 'Enviado'),
+        (STATUS_FALHOU, 'Falhou'),
+    ]
+    ORIGEM_CHOICES = [
+        ('AUTO', 'Automático'),
+        ('MANUAL', 'Manual'),
+    ]
+
+    fatura = models.ForeignKey(
+        FaturaM10,
+        on_delete=models.CASCADE,
+        related_name='travas_envio_qualidade',
+    )
+    dia_local = models.DateField(db_index=True)
+    destinatario_norm = models.CharField(max_length=20, db_index=True)
+    template_nome = models.CharField(max_length=120, blank=True, default='')
+    origem = models.CharField(max_length=10, choices=ORIGEM_CHOICES, default='AUTO')
+    status = models.CharField(max_length=12, choices=STATUS_CHOICES, default=STATUS_RESERVADO)
+    criado_em = models.DateTimeField(auto_now_add=True)
+    atualizado_em = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = 'Trava diária de envio Qualidade'
+        verbose_name_plural = 'Travas diárias de envio Qualidade'
+        constraints = [
+            models.UniqueConstraint(
+                fields=['fatura', 'dia_local'],
+                name='uq_qualidade_envio_fatura_dia',
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=['destinatario_norm', 'template_nome', 'dia_local'],
+                name='crm_qual_trava_dest_tpl_idx',
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return f"Trava fatura={self.fatura_id} dia={self.dia_local} {self.status}"
+
+
 class HistoricoBuscaFatura(models.Model):
     """Histórico detalhado de execuções de busca de faturas"""
     TIPO_BUSCA_CHOICES = [

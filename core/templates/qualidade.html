@@ -3039,6 +3039,30 @@
                 body: JSON.stringify(body),
             });
             const data = await r.json().catch(() => ({}));
+            if (r.status === 409 || data.codigo === 'duplicado_dia') {
+                const seguir = window.confirm(
+                    (data.erro || 'Já houve tentativa desta fatura hoje.')
+                    + '\n\nReenviar mesmo assim?'
+                );
+                if (!seguir) throw new Error(data.erro || 'Reenvio cancelado.');
+                body.confirmar_reenvio = true;
+                const r2 = await fetch(`${API}/api/qualidade/contratos/${contratoId}/enviar/`, {
+                    method: 'POST',
+                    headers: authHeaders(),
+                    body: JSON.stringify(body),
+                });
+                const data2 = await r2.json().catch(() => ({}));
+                if (!r2.ok || data2.ok === false) {
+                    throw new Error(data2.erro || data2.error || 'Falha no reenvio');
+                }
+                setEnvioLoading(false, data2.detail || 'Enviado com sucesso.');
+                alert(data2.detail || 'Cobrança enviada com sucesso.');
+                modalEnvio.hide();
+                marcarFocoAposAcao(contratoId);
+                if (typeof carregarDashboard === 'function') carregarDashboard();
+                if (typeof carregarPreviewCobranca === 'function') carregarPreviewCobranca();
+                return;
+            }
             if (!r.ok || data.ok === false) {
                 throw new Error(data.erro || data.error || data.detail || 'Falha no envio');
             }
@@ -3390,8 +3414,21 @@
     }
 
     window.enviarWhatsappAtrasados = async function () {
+        const btnAtrasados = document.getElementById('btn-enviar-atrasados');
+        if (btnAtrasados && btnAtrasados.disabled) return;
+        if (btnAtrasados) {
+            btnAtrasados.disabled = true;
+            btnAtrasados.innerHTML = '<span class="spinner-border spinner-border-sm"></span> Preparando…';
+        }
+        const reabilitarAtrasados = () => {
+            if (btnAtrasados) {
+                btnAtrasados.disabled = false;
+                btnAtrasados.innerHTML = '<i class="bi bi-whatsapp"></i>';
+            }
+        };
         if (!mesAtual) {
             alert('Selecione um mês antes de enviar.');
+            reabilitarAtrasados();
             return;
         }
         const filaEnvio = (fila === 'atrasados_lt60' || fila === 'atrasados_gte60')
@@ -3415,6 +3452,7 @@
             preview = dPrev;
         } catch (e) {
             alert(e.message || 'Não foi possível preparar o envio.');
+            reabilitarAtrasados();
             return;
         }
         const aEnviar = Number(preview.a_enviar || 0);
@@ -3425,6 +3463,7 @@
                     ? `Nenhum ${labelFila} pendente. ${jaHoje} já receberam WhatsApp hoje.`
                     : `Nenhum ${labelFila} elegível para envio neste mês.`
             );
+            reabilitarAtrasados();
             return;
         }
         const ok = window.confirm(
@@ -3432,7 +3471,10 @@
             `Quem já recebeu hoje (${jaHoje}) será pulado.\n` +
             `Acompanhe o resultado na aba Envios.`
         );
-        if (!ok) return;
+        if (!ok) {
+            reabilitarAtrasados();
+            return;
+        }
         const btn = document.getElementById('btn-enviar-atrasados');
         if (btn) {
             btn.disabled = true;

@@ -300,12 +300,16 @@ class QualidadeEnviarCobrancaView(APIView):
 
         try:
             if canal in ('whatsapp', 'wpp', 'zap'):
+                confirmar = str(request.data.get('confirmar_reenvio') or '').lower() in (
+                    '1', 'true', 'sim',
+                )
                 resultado = qs.enviar_cobranca_whatsapp(
                     pk,
                     fatura_id,
                     request.user,
                     telefone_override=request.data.get('telefone'),
                     modo='reducao_sinal',
+                    confirmar_reenvio=confirmar,
                 )
             elif canal in ('email', 'e-mail', 'mail'):
                 resultado = qs.enviar_cobranca_email(
@@ -316,6 +320,8 @@ class QualidadeEnviarCobrancaView(APIView):
                 )
             else:
                 return Response({'error': 'canal deve ser whatsapp ou email'}, status=400)
+            if resultado.get('codigo') == 'duplicado_dia':
+                return Response(resultado, status=status.HTTP_409_CONFLICT)
             code = status.HTTP_200_OK if resultado.get('ok') else status.HTTP_400_BAD_REQUEST
             return Response(resultado, status=code)
         except Exception as e:

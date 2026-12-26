@@ -8,14 +8,14 @@ from __future__ import annotations
 
 import logging
 import re
-import threading
 import time
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta
 from typing import Any, Optional
 
 from dateutil.relativedelta import relativedelta
 from django.conf import settings
 from django.core.mail import EmailMultiAlternatives
+from django.db import IntegrityError, transaction
 from django.db.models import CharField, Count, F, Func, Q, QuerySet, Value
 from django.db.utils import OperationalError, ProgrammingError
 from django.db.models.functions import Coalesce, TruncMonth
@@ -30,6 +30,7 @@ from crm_app.models import (
     ContratoM10,
     FaturaM10,
     ImportacaoFPD,
+    QualidadeEnvioTravaDia,
     QualidadeFocoTratamento,
     SafraM10,
     StatusCRM,
@@ -3153,6 +3154,7 @@ def enviar_cobranca_whatsapp(
     telefone_override: Optional[str] = None,
     *,
     modo: str = "auto",
+    confirmar_reenvio: bool = False,
 ) -> dict[str, Any]:
     """
     Envia cobrança via WhatsApp.
@@ -3203,6 +3205,43 @@ def enviar_cobranca_whatsapp(
             'erro': 'Telefone não informado. Informe e grave o contato do cliente.',
             'historico_gravado': historico_ok,
         }
+
+    origem_trava = 'MANUAL' if getattr(user, 'pk', None) else 'AUTO'
+    template_previsto = ''
+    try:
+        template_previsto, _ = escolher_template_fatura_cobranca(fatura, modo=modo)
+    except Exception:
+        template_previsto = ''
+    if not confirmar_reenvio:
+        if tentativa_destinatario_template_hoje(telefone, template_previsto):
+            return {
+                'ok': False,
+                'codigo': 'duplicado_dia',
+                'erro': 'Já houve tentativa deste telefone e template hoje. Confirme o reenvio.',
+                'status_http': 409,
+            }
+        reservou, motivo_trava = reservar_envio_fatura_dia(
+            fatura,
+            destinatario=telefone,
+            template_nome=template_previsto,
+            origem=origem_trava,
+            forcar=False,
+        )
+        if not reservou:
+            return {
+                'ok': False,
+                'codigo': 'duplicado_dia',
+                'erro': motivo_trava or 'Já houve tentativa desta fatura hoje.',
+                'status_http': 409,
+            }
+    else:
+        reservar_envio_fatura_dia(
+            fatura,
+            destinatario=telefone,
+            template_nome=template_previsto,
+            origem=origem_trava,
+            forcar=True,
+        )
 
     nome_atendente = ''
     if user is not None:
@@ -3282,6 +3321,7 @@ def enviar_cobranca_whatsapp(
             template_nome=template_usado,
             status_entrega='FALHOU',
         )
+        concluir_trava_envio(fatura, sucesso=False)
         return {
             'ok': False,
             'erro': str(exc),
@@ -3320,6 +3360,8 @@ def enviar_cobranca_whatsapp(
     )
     if ok and telefone_override and historico_ok:
         atualizar_contato(contrato.id, telefone=telefone_override)
+    # Aceite da API trava o dia mesmo se o histórico falhar, para não reenviar.
+    concluir_trava_envio(fatura, sucesso=bool(ok))
     if not historico_ok:
         return {
             'ok': False,
@@ -4054,19 +4096,124 @@ def classificar_motivo_bloqueio_cobranca(ok_tratar: bool, motivo_dados: str) -> 
     return (motivo_dados or 'Dados incompletos')[:80]
 
 
+def intervalo_dia_local(dia: Optional[date] = None) -> tuple[datetime, datetime]:
+    """Retorna [início, fim) do dia civil em America/Sao_Paulo."""
+    from zoneinfo import ZoneInfo
+
+    alvo = dia or timezone.localdate()
+    tz = ZoneInfo('America/Sao_Paulo')
+    inicio = datetime.combine(alvo, time.min, tzinfo=tz)
+    return inicio, inicio + timedelta(days=1)
+
+
+def _normalizar_destinatario(telefone: str) -> str:
+    return re.sub(r'\D', '', str(telefone or ''))[:20]
+
+
+def liberar_travas_reservadas_antigas(*, minutos: int = 10) -> int:
+    """Marca RESERVADO antigo como FALHOU para não travar o dia nem reenviar em loop."""
+    corte = timezone.now() - timedelta(minutes=max(1, int(minutos)))
+    return QualidadeEnvioTravaDia.objects.filter(
+        status=QualidadeEnvioTravaDia.STATUS_RESERVADO,
+        atualizado_em__lt=corte,
+    ).update(status=QualidadeEnvioTravaDia.STATUS_FALHOU, atualizado_em=timezone.now())
+
+
+def reservar_envio_fatura_dia(
+    fatura: FaturaM10,
+    *,
+    destinatario: str,
+    template_nome: str,
+    origem: str,
+    forcar: bool = False,
+) -> tuple[bool, str]:
+    """Reserva (fatura, dia local). IntegrityError ou status ativo bloqueia o 2º disparo."""
+    liberar_travas_reservadas_antigas()
+    dia = timezone.localdate()
+    dest = _normalizar_destinatario(destinatario)
+    origem_eff = 'MANUAL' if origem == 'MANUAL' else 'AUTO'
+    try:
+        with transaction.atomic():
+            trava, criada = QualidadeEnvioTravaDia.objects.select_for_update().get_or_create(
+                fatura=fatura,
+                dia_local=dia,
+                defaults={
+                    'destinatario_norm': dest,
+                    'template_nome': (template_nome or '')[:120],
+                    'origem': origem_eff,
+                    'status': QualidadeEnvioTravaDia.STATUS_RESERVADO,
+                },
+            )
+            if criada:
+                return True, ''
+            if trava.status == QualidadeEnvioTravaDia.STATUS_ENVIADO and not forcar:
+                return False, 'Já houve envio aceito desta fatura hoje.'
+            if trava.status == QualidadeEnvioTravaDia.STATUS_RESERVADO and not forcar:
+                return False, 'Já existe uma tentativa desta fatura em andamento hoje.'
+            if trava.status == QualidadeEnvioTravaDia.STATUS_FALHOU and not forcar:
+                return False, 'Já houve tentativa desta fatura hoje.'
+            trava.destinatario_norm = dest
+            trava.template_nome = (template_nome or '')[:120]
+            trava.origem = origem_eff
+            trava.status = QualidadeEnvioTravaDia.STATUS_RESERVADO
+            trava.save(update_fields=[
+                'destinatario_norm', 'template_nome', 'origem', 'status', 'atualizado_em',
+            ])
+            return True, ''
+    except IntegrityError:
+        return False, 'Já existe uma tentativa desta fatura hoje.'
+
+
+def concluir_trava_envio(fatura: FaturaM10, *, sucesso: bool) -> None:
+    QualidadeEnvioTravaDia.objects.filter(
+        fatura=fatura,
+        dia_local=timezone.localdate(),
+    ).update(
+        status=(
+            QualidadeEnvioTravaDia.STATUS_ENVIADO
+            if sucesso
+            else QualidadeEnvioTravaDia.STATUS_FALHOU
+        ),
+        atualizado_em=timezone.now(),
+    )
+
+
+def tentativa_destinatario_template_hoje(destinatario: str, template_nome: str) -> bool:
+    if not getattr(settings, 'COBRANCA_DEDUP_DEST_TEMPLATE_DIA', False):
+        return False
+    dest = _normalizar_destinatario(destinatario)
+    if not dest or not template_nome:
+        return False
+    return QualidadeEnvioTravaDia.objects.filter(
+        destinatario_norm=dest,
+        template_nome=template_nome,
+        dia_local=timezone.localdate(),
+        status__in=[
+            QualidadeEnvioTravaDia.STATUS_RESERVADO,
+            QualidadeEnvioTravaDia.STATUS_ENVIADO,
+            QualidadeEnvioTravaDia.STATUS_FALHOU,
+        ],
+    ).exists()
+
+
 def ja_enviou_template_cobranca_hoje(fatura: FaturaM10, *, dia: Optional[date] = None) -> bool:
     """Dedup do job automático: tentativa de template no dia local.
 
     Conta aceite da API e falha posterior da Meta (ex.: 131048). Sem isso o job
     reenviaria cobrança no mesmo dia e agravaria bloqueio de spam.
+    Usa o intervalo [início, fim) em America/Sao_Paulo, sem ``__date``.
     """
+    alvo = dia or timezone.localdate()
+    if QualidadeEnvioTravaDia.objects.filter(fatura=fatura, dia_local=alvo).exists():
+        return True
     if HistoricoEnvioQualidade is None:
         return False
-    alvo = dia or timezone.localdate()
+    inicio, fim = intervalo_dia_local(alvo)
     return HistoricoEnvioQualidade.objects.filter(
         fatura=fatura,
         canal='WHATSAPP',
-        criado_em__date=alvo,
+        criado_em__gte=inicio,
+        criado_em__lt=fim,
     ).filter(
         Q(sucesso=True)
         | Q(message_id__gt='')
@@ -4601,6 +4748,7 @@ def enviar_cobranca_atrasados_lote(
             fatura.id,
             user,
             modo='reducao_sinal',
+            confirmar_reenvio=bool(forcar),
         )
         if result.get('historico_gravado') is False:
             erros += 1
@@ -4648,7 +4796,7 @@ def iniciar_envio_atrasados_async(
     fila: str = FILA_ATRASADOS,
     forcar: bool = False,
 ) -> dict[str, Any]:
-    """Dispara o lote em thread para não estourar timeout HTTP."""
+    """Dispara o lote no worker Celery. Em falha do broker, executa de forma síncrona."""
     preview = preview_envio_atrasados(lente=lente, mes=mes, fila=fila)
     if int(preview.get('a_enviar') or 0) <= 0:
         return {
@@ -4659,36 +4807,25 @@ def iniciar_envio_atrasados_async(
         }
     user_id = getattr(user, 'pk', None)
 
-    def _run() -> None:
-        import django.db
+    from crm_app.tasks_celery import enviar_atrasados_qualidade_task
 
-        django.db.close_old_connections()
-        try:
-            usuario = None
-            if user_id:
-                from django.contrib.auth import get_user_model
-
-                usuario = get_user_model().objects.filter(pk=user_id).first()
-            enviar_cobranca_atrasados_lote(
-                lente=lente,
-                mes=mes,
-                user=usuario,
-                fila=fila,
-                forcar=forcar,
-            )
-        except Exception:
-            logger.exception(
-                '[Qualidade] Falha no reenvio async mes=%s fila=%s', mes, fila
-            )
-        finally:
-            django.db.close_old_connections()
-
-    thread = threading.Thread(
-        target=_run,
-        daemon=True,
-        name='qualidade-envio-atrasados',
-    )
-    thread.start()
+    try:
+        enviar_atrasados_qualidade_task.delay(
+            lente,
+            mes,
+            user_id,
+            fila,
+            bool(forcar),
+        )
+    except Exception:
+        logger.exception('[Qualidade] Celery indisponível; executando lote de forma síncrona')
+        enviar_atrasados_qualidade_task(
+            lente,
+            mes,
+            user_id,
+            fila,
+            bool(forcar),
+        )
     return {
         'ok': True,
         'iniciado': True,
