@@ -543,6 +543,46 @@ def enviar_template_funil(
     return bool(ok), resp
 
 
+def _variantes_telefone_janela(telefone: str) -> set[str]:
+    digitos = re.sub(r"\D", "", str(telefone or ""))
+    variantes: set[str] = set()
+    if not digitos:
+        return variantes
+    variantes.add(digitos)
+    if digitos.startswith("55") and len(digitos) > 11:
+        variantes.add(digitos[2:])
+    elif not digitos.startswith("55") and len(digitos) >= 10:
+        variantes.add("55" + digitos)
+    return variantes
+
+
+def janela_24h_aberta_para_cliente(telefone: str, agora: Optional[datetime] = None) -> bool:
+    """Janela de atendimento aberta só com ``janela_aberta_ate`` futuro.
+
+    Espelha o inbox: ``NULL`` ou data já passada significam janela fechada.
+    Sem conversa conhecida, o texto livre também fica bloqueado.
+    """
+    from crm_app.models import WhatsAppConversation
+
+    agora = agora or timezone.now()
+    variantes = _variantes_telefone_janela(telefone)
+    if not variantes:
+        return False
+    conversas = WhatsAppConversation.objects.filter(telefone__in=list(variantes)).only(
+        "janela_aberta_ate"
+    )
+    if not conversas.exists():
+        sufixo = next(iter(variantes))[-11:]
+        conversas = WhatsAppConversation.objects.filter(telefone__endswith=sufixo).only(
+            "janela_aberta_ate"
+        )[:20]
+    for conversa in conversas:
+        janela = conversa.janela_aberta_ate
+        if janela and janela > agora:
+            return True
+    return False
+
+
 def tentar_enviar_ou_texto(
     telefone: str,
     template_name: str,
@@ -550,23 +590,48 @@ def tentar_enviar_ou_texto(
     fallback_texto: str,
 ) -> Tuple[bool, Any, str]:
     """
-    Tenta template Meta; se desabilitado/falhar, envia texto livre.
+    Tenta template Meta. Texto livre só sai com a janela de 24h aberta.
+    Fora da janela, devolve a falha original do template.
     Retorna (ok, resposta, canal) com canal in ('template','texto').
     """
     from crm_app.whatsapp_service import WhatsAppService
 
+    resp_template: Any = None
     if templates_habilitados():
-        ok, resp = enviar_template_cliente(telefone, template_name, body_params)
+        ok, resp_template = enviar_template_cliente(telefone, template_name, body_params)
         if ok:
-            return True, resp, "template"
+            return True, resp_template, "template"
         logger.warning(
-            "[NioTemplates] Fallback texto após falha template=%s resp=%s",
+            "[NioTemplates] Falha template=%s resp=%s",
             template_name,
-            resp,
+            resp_template,
         )
+    if not janela_24h_aberta_para_cliente(telefone):
+        logger.warning(
+            "[NioTemplates] Janela 24h fechada; sem fallback texto template=%s erro_template=%s",
+            template_name,
+            resp_template,
+        )
+        if resp_template is None:
+            resp_template = {
+                "status": "error",
+                "message": "Janela 24h fechada e template indisponível.",
+            }
+        return False, resp_template, "template"
+    logger.warning(
+        "[NioTemplates] Fallback texto com janela aberta template=%s erro_template=%s",
+        template_name,
+        resp_template,
+    )
     ok, resp = WhatsAppService.para_cliente().enviar_mensagem_texto(
         telefone, fallback_texto, variar=False
     )
+    if not ok:
+        logger.warning(
+            "[NioTemplates] Fallback texto falhou template=%s erro_template=%s",
+            template_name,
+            resp_template,
+        )
     return bool(ok), resp, "texto"
 
 

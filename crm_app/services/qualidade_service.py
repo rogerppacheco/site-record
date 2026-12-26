@@ -2845,9 +2845,10 @@ def _registrar_historico_envio(
     message_id: str = '',
     status_entrega: str = '',
     erro_codigo: str = '',
-) -> None:
+) -> bool:
     if HistoricoEnvioQualidade is None:
-        return
+        logger.critical('[Qualidade] HistoricoEnvioQualidade indisponível; envio sem rastro.')
+        return False
     # AUTO = job sem usuário; MANUAL = tela; SISTEMA = webhook/botões
     if origem:
         origem_eff = origem
@@ -2876,8 +2877,14 @@ def _registrar_historico_envio(
             erro_codigo=(erro_codigo or '')[:32],
             status_atualizado_em=timezone.now() if status_eff else None,
         )
+        return True
     except Exception:
-        logger.exception('[Qualidade] Falha ao registrar HistoricoEnvioQualidade')
+        logger.critical(
+            '[Qualidade] Falha ao registrar HistoricoEnvioQualidade fatura_id=%s',
+            getattr(fatura, 'id', None),
+            exc_info=True,
+        )
+        return False
 
 
 def _digitos_telefone_variantes(telefone: str) -> set[str]:
@@ -3181,7 +3188,7 @@ def enviar_cobranca_whatsapp(
     contato = enriquecer_contato_contrato(contrato)
     telefone = (telefone_override or '').strip() or contato.get('telefone')
     if not telefone:
-        _registrar_historico_envio(
+        historico_ok = _registrar_historico_envio(
             contrato=contrato,
             fatura=fatura,
             canal='WHATSAPP',
@@ -3191,10 +3198,11 @@ def enviar_cobranca_whatsapp(
             sucesso=False,
             erro='Telefone não informado. Informe e grave o contato do cliente.',
         )
-        return {'ok': False, 'erro': 'Telefone não informado. Informe e grave o contato do cliente.'}
-
-    if telefone_override:
-        atualizar_contato(contrato.id, telefone=telefone_override)
+        return {
+            'ok': False,
+            'erro': 'Telefone não informado. Informe e grave o contato do cliente.',
+            'historico_gravado': historico_ok,
+        }
 
     nome_atendente = ''
     if user is not None:
@@ -3246,13 +3254,23 @@ def enviar_cobranca_whatsapp(
                 incluir_dias_atraso=incluir_atraso,
             )
         else:
-            ok, resp = WhatsAppService.para_cliente().enviar_mensagem_texto(
-                telefone, mensagem, variar=False
-            )
-            canal = 'roteiro1'
+            from crm_app.services.whatsapp.nio_templates import janela_24h_aberta_para_cliente
+
+            if not janela_24h_aberta_para_cliente(telefone):
+                ok = False
+                canal = 'roteiro1'
+                resp = {
+                    'status': 'error',
+                    'message': 'Janela 24h fechada. Texto livre de cobrança bloqueado.',
+                }
+            else:
+                ok, resp = WhatsAppService.para_cliente().enviar_mensagem_texto(
+                    telefone, mensagem, variar=False
+                )
+                canal = 'roteiro1'
     except Exception as exc:
         logger.exception('[Qualidade] Erro WhatsApp contrato=%s', contrato_id)
-        _registrar_historico_envio(
+        historico_ok = _registrar_historico_envio(
             contrato=contrato,
             fatura=fatura,
             canal='WHATSAPP',
@@ -3264,7 +3282,11 @@ def enviar_cobranca_whatsapp(
             template_nome=template_usado,
             status_entrega='FALHOU',
         )
-        return {'ok': False, 'erro': str(exc)}
+        return {
+            'ok': False,
+            'erro': str(exc),
+            'historico_gravado': historico_ok,
+        }
 
     from crm_app.services.whatsapp.status_entrega_service import (
         extrair_erro_meta,
@@ -3273,13 +3295,21 @@ def enviar_cobranca_whatsapp(
 
     message_id = extrair_message_id_resposta(resp)
     erro_codigo, erro_meta = extrair_erro_meta(resp)
+    if not erro_codigo and isinstance(resp, dict):
+        bruto = resp.get('statusCode') or resp.get('http_status') or resp.get('status_code')
+        if bruto not in (None, '', 'error', 'success'):
+            erro_codigo = str(bruto)[:32]
     erro_txt = None if ok else (erro_meta or str(resp) if resp else 'Falha no envio WhatsApp')
-    _registrar_historico_envio(
+    prefixo = canal if ok or canal == 'roteiro1' else 'template'
+    if not ok and template_usado:
+        prefixo = 'template'
+        canal = 'template'
+    historico_ok = _registrar_historico_envio(
         contrato=contrato,
         fatura=fatura,
         canal='WHATSAPP',
         destinatario=telefone,
-        mensagem=f'[{canal}] {mensagem[:500]}',
+        mensagem=f'[{prefixo}] {mensagem[:500]}',
         user=user,
         sucesso=bool(ok),
         erro=erro_txt,
@@ -3288,8 +3318,20 @@ def enviar_cobranca_whatsapp(
         status_entrega='ACEITO' if ok else 'FALHOU',
         erro_codigo=erro_codigo,
     )
+    if ok and telefone_override and historico_ok:
+        atualizar_contato(contrato.id, telefone=telefone_override)
+    if not historico_ok:
+        return {
+            'ok': False,
+            'erro': 'Falha ao gravar histórico do envio. Lote interrompido para evitar reenvio.',
+            'historico_gravado': False,
+            'fatura_id': fatura.id,
+            'canal': canal,
+            'template_nome': template_usado,
+        }
     return {
         'ok': bool(ok),
+        'historico_gravado': True,
         'telefone': telefone,
         'fatura_id': fatura.id,
         'mensagem': mensagem,
@@ -4560,6 +4602,13 @@ def enviar_cobranca_atrasados_lote(
             user,
             modo='reducao_sinal',
         )
+        if result.get('historico_gravado') is False:
+            erros += 1
+            logger.critical(
+                '[Qualidade] Historico nao gravado no lote mes=%s; interrompendo reenvio',
+                mes,
+            )
+            break
         if result.get('ok'):
             enviados += 1
         else:
